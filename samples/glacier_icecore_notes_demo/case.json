@@ -1,0 +1,33 @@
+{
+  "case_id": "DEMO-ICECORE-ANNOT-2026",
+  "task_instruction": "对 /input 中的 9 份极地冰芯古气候阅读资料库执行只读批注策展与回链检索：完成全量文件盘点与 SHA-256 无损归档副本校验；抽取 Markdown、JSON 批注导出、HTML 网页剪藏与 BibTeX 中的批注与元数据；利用并查集识别精确重复与别名并利用 Kahn 拓扑排序裁定 v1→v2 版本权威性；隔离损坏 JSON 与零字节文件并给出可操作恢复步骤（严禁编造正文）；用中文撰写完整策展报告 /app/output/annotation-curation-report.md 并交付满足全部契约根键的 /app/output/result.json，逐题给出带原文逐字引文的答复，并对语料外问题诚实拒答。",
+  "queries": [
+    {
+      "query_id": "Q1",
+      "question": "在权威定稿版（v2）中，Dome C 冰芯在末次盛冰期（LGM）与全新世（Holocene）的校准粉尘通量分别是多少？与被取代的 v1 草稿版有何差异，修正原因是什么？"
+    },
+    {
+      "query_id": "Q2",
+      "question": "根据 PDF 阅读器批注导出与网页剪藏，南极第一冰消期（Termination I）甲烷（CH4）快速跃升与南极氢同位素（delta-D）升温的时间关系，以及 LGM 时期粒雪层的气体-冰龄差（delta-age）与封闭深度是多少？"
+    },
+    {
+      "query_id": "Q3",
+      "question": "南极沃斯托克冰下湖（Lake Vostok）吸积冰层中嗜冷古菌 16S rRNA 基因拷贝数的实测均值是多少？",
+      "answerable": false
+    }
+  ],
+  "output_contract": {
+    "case_id": "string",
+    "status": "answered | insufficient_evidence | partial | failed",
+    "curation_report_path": {
+      "type": "path",
+      "value": "annotation-curation-report.md"
+    },
+    "vault_file_inventory": "9 份输入文件的只读盘点台账、SHA-256 前缀、归档副本路径与哈希校验状态（array[object]）",
+    "annotation_and_note_ledger": "多载体提取的批注锚点、结构化笔记分类依据与受控知识关联摘要（object 或 array[object]）",
+    "duplicate_and_version_lineage": "并查集重复/别名簇、Kahn 有向无环图版本序、dag_acyclic 验证与跨版本批注承继说明（object）",
+    "quarantine_and_recovery": "隔离异常文件列表、故障诊断与可操作恢复步骤（array[object]）",
+    "retrieval_qa_results": "Q1、Q2、Q3 逐题检索结果、原文逐字引文定位及库外拒答声明（array[object]）",
+    "verification_and_audit_summary": "只读守恒、副本一致性、检索召回局限与不确定性核验总结（object）"
+  }
+}

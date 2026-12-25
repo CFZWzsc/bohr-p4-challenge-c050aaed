@@ -1,0 +1,39 @@
+{
+  "export_tool": "offline-reader-demo-v1",
+  "metadata": {
+    "title": "Termination I Antarctic Methane and Deuterium Synchronization Notes",
+    "year": 2024
+  },
+  "annotations": [
+    {
+      "type": "highlight",
+      "color": [1.0, 0.92, 0.23],
+      "page": 4,
+      "bbox": [68.5, 512.0, 518.4, 540.2],
+      "quote": "Antarctic delta-D warming initiated at 17.8 ka BP whereas the abrupt CH4 rise lagged by 800 +/- 200 yr before jumping sharply at 14.6 ka BP.",
+      "note": "核心结论：第一冰消期甲烷跃升滞后于南极氢同位素升温约 800 ± 200 年，14.6 ka BP 出现剧烈跃升。",
+      "author": "LabCurator",
+      "tags": ["Termination-I", "CH4-lag", "delta-D"]
+    },
+    {
+      "type": "underline",
+      "color": [0.18, 0.52, 0.88],
+      "page": 7,
+      "bbox": [72.0, 298.4, 496.0, 319.6],
+      "quote": "Continuous-flow meltwater laser spectroscopy achieved 1.5 ppbv precision for CH4 at 2 cm depth resolution.",
+      "note": "方法要点：连续流激光光谱测甲烷精度 1.5 ppbv，深度分辨率 2 cm，可复用至高分辨定年。",
+      "author": "LabCurator",
+      "tags": ["method", "laser-spectroscopy", "CH4"]
+    },
+    {
+      "type": "margin_note",
+      "color": [0.90, 0.20, 0.20],
+      "page": 9,
+      "bbox": [310.0, 410.0, 520.0, 445.0],
+      "quote": "Firn gas-age uncertainty dominates synchronization error across low-accumulation East Antarctic plateau cores.",
+      "note": "待验证疑点：南极内陆低积累率区粒雪定年误差主导同步不确定度，需结合网页剪藏中 delta-age 数据核对。",
+      "author": "LabCurator",
+      "tags": ["firn", "delta-age", "uncertainty"]
+    }
+  ]
+}
