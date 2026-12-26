@@ -1,47 +1,50 @@
-runtime_profile:
-  interpreter: python3
-  minimum_version: "3.10"
-  network_access: disabled
-  bytecode_generation: disabled
-stdlib_modules:
+profile_version: "2.0"
+execution:
+  runtime: python3
+  min_python: "3.10"
+  offline_only: true
+  bytecode: disabled
+  exit_policy: non_blocking_zero
+standard_library:
   - argparse
   - collections
-  - contextlib
   - csv
-  - dataclasses
   - difflib
   - hashlib
   - html.parser
-  - io
+  - itertools
   - json
   - os
   - pathlib
   - re
   - shutil
   - stat
+  - sys
   - tempfile
+  - typing
   - xml.etree.ElementTree
   - zipfile
   - zlib
-optional_guarded_modules:
-  - name: fitz
-    role: native PDF annotation & dual-column word bbox extraction
-    fallback: pypdf -> stdlib FlateDecode dictionary scan
-  - name: pypdf
-    role: secondary PDF annotation dictionary reader
-    fallback: stdlib FlateDecode dictionary scan
-  - name: yaml
-    role: optional YAML sidecar metadata parser
-    fallback: stdlib line text inspection
-mount_contract:
-  readonly_input: /input
-  scratch_workspace: /app/work
-  deliverables_output: /app/output
-  result_json_utf8_ceiling_bytes: 22528
-  deliverable_files:
+guarded_optional_packages:
+  - package: fitz
+    purpose: native PDF annotation geometry and dual-column word alignment
+    fallback: pypdf -> stdlib FlateDecode scanner
+  - package: pypdf
+    purpose: secondary PDF annotation dictionary fallback
+    fallback: stdlib FlateDecode scanner
+  - package: yaml
+    purpose: optional YAML sidecar parsing
+    fallback: stdlib key-value text parser
+workspace_mounts:
+  input_readonly: /input
+  scratch_dir: /app/work
+  output_dir: /app/output
+  result_json_max_bytes: 22528
+  editable_outputs:
     - result.json
-    - annotation-curation-report.md
+    - curation-report.md
     - manifest.csv
+    - metadata.json
     - annotations.jsonl
     - notes.jsonl
     - links.json
