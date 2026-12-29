@@ -1,53 +1,23 @@
-profile_version: "2.0"
-execution:
+skill:
+  name: literature-annotation-lineage-curator
+  entrypoint: scripts/run_skill_safe.py
   runtime: python3
   min_python: "3.10"
   offline_only: true
-  bytecode: disabled
-  exit_policy: non_blocking_zero
-standard_library:
-  - argparse
-  - collections
-  - csv
-  - difflib
-  - hashlib
-  - html.parser
-  - itertools
-  - json
-  - os
-  - pathlib
-  - re
-  - shutil
-  - stat
-  - sys
-  - tempfile
-  - typing
-  - xml.etree.ElementTree
-  - zipfile
-  - zlib
-guarded_optional_packages:
-  - package: fitz
-    purpose: native PDF annotation geometry and dual-column word alignment
-    fallback: pypdf -> stdlib FlateDecode scanner
-  - package: pypdf
-    purpose: secondary PDF annotation dictionary fallback
-    fallback: stdlib FlateDecode scanner
-  - package: yaml
-    purpose: optional YAML sidecar parsing
-    fallback: stdlib key-value text parser
-workspace_mounts:
+  bytecode_disabled: true
+engine_modules:
+  - annot_lineage_engine/__init__.py
+  - annot_lineage_engine/carrier_harvester.py
+  - annot_lineage_engine/dag_reconciler.py
+  - annot_lineage_engine/quote_coalescer.py
+  - annot_lineage_engine/ledger_verifier.py
+optional_readers_guarded:
+  - pymupdf
+  - pypdf
+mounts:
   input_readonly: /input
-  scratch_dir: /app/work
-  output_dir: /app/output
-  result_json_max_bytes: 22528
-  editable_outputs:
-    - result.json
-    - curation-report.md
-    - manifest.csv
-    - metadata.json
-    - annotations.jsonl
-    - notes.jsonl
-    - links.json
-    - search-index.json
-    - versions.json
-    - operations.jsonl
+  work_scratch: /app/work
+  output_deliverables: /app/output
+limits:
+  result_json_max_bytes: 18000
+  stdout_summary_max_bytes: 2000

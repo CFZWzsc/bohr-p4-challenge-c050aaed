@@ -1,58 +1,57 @@
 ---
-name: margin-lineage-keeper
-description: 面向科研阅读批注整理、版本谱系维护与原文回链检索的离线工作流技能。当工单提供 PDF、DOCX、Markdown、HTML、JSON、CSV 或 BibTeX 等阅读资料，要求只读盘点文件与权限、抽取带页码坐标与颜色类型的批注、记录元数据出处与置信度、归并重复副本与多版本关系、隔离损坏或无文本层文件，并交付中文报告与契约齐全的 /app/output/result.json 时启用。
+name: literature-annotation-lineage-curator
+description: 面向多载体科研批注整理与版本谱系维护的离线确定性工具流。只读解析 Markdown、文本、JSON、CSV、HTML、BibTeX、DOCX 与 PDF 中的高亮、颜色标签、页边批注及头信息元数据，借助并查集归并同源冗余引文并运行有向无环图拓扑校验，交付严格遵循运行时 output_contract 的紧凑 result.json 与可复核谱系档案。
 ---
 
-# 科研阅读批注整理、谱系维护与回链检索
+# 文献批注谱系策展规程
 
-本技能在只读 `/input` 上执行「盘点与无损复制 → 多载体批注与元数据抽取 → 去重与无环版本归并 → 结构化笔记与检索入库 → 契约终审收敛」闭环。原始文件全程不得修改、移动或删除；缺失页码、手写无文本层、损坏文件与库外提问必须如实披露，绝不凭空补造。
+## 交付契约与目录约定
+- **只读输入**：`/input/case.json`（含 `case_id`、`output_contract` 及可选 `queries`/`administrative_notes`）、`/input/task.md` 与全部语料目录；运行前后必须保持所有输入字节与 SHA-256 摘要零改动（`source_mutation: "none"`）。
+- **工作区与主产物**：中间简报写入 `/app/work/`（`dossier.md`、`quotes_index.txt`、`input_snapshot.json`）；最终交付写入 `/app/output/`，核心文件包括紧凑 `result.json`（原始 UTF-8 体积不超过 `18,000 B`）、`curation-report.md`、`preserved_copies/`（SHA-256 一致性副本）及 `manifest.csv`、`metadata.json`、`annotations.jsonl`、`notes.jsonl`、`links.json`、`search-index.json`、`versions.json`、`operations.jsonl`。
+- **契约根键保真**：`case_id`、`status` 以及 `output_contract` 声明的每个字段（例如 `vault_file_inventory`、`structured_knowledge_notes`、`version_conflicts`、`retrieval_qa_results`）均须直接置于 `result.json` 顶层，且严格遵守契约规定的数组/对象/字符串类型。
+- **状态枚举与三态证据**：
+  - `status` 取值受限于 `complete` / `partial` / `insufficient_input` / `failed`（若 `output_contract` 显式给出枚举则自动对齐）；语料完整可解且无跳过/环路/未解决项时**必须**标 `complete`，严禁无故降级为 `partial` 或输出免责套话。
+  - 证据严格区分三态：`reported`（必具 `source_file` + `locator` + 逐字 `verbatim_quote`）、`not_reported`（语料无据时诚实标 `insufficient_evidence` / `NO_EVIDENCE` 且 `citations: []`）、`not_applicable`。
 
-## 适用边界与参考手册
+## 多载体解析与谱系护栏
+| 维度 | 强约束规则 |
+|---|---|
+| 标记并存 | 同步解析 `==...==` 内联高亮与 `[Type\|Color]` 颜色批注，二者互不覆盖；保留原始颜色与页码（无页码填 `null`，绝不用序号冒充） |
+| 办公与 PDF | 标准库 `zipfile + ElementTree` 解析 DOCX `word/comments.xml` 与高亮；PDF 优先双栏分栏读取并按注释坐标裁剪，无文本层只记 `unresolved` 不做 OCR 猜测 |
+| 元数据溯源 | 提取 `Key:Value` / Frontmatter / `core.xml` / 文件名线索并逐项标注来源与置信度，禁止联网补 DOI 或输出 `zotero://` 链接 |
+| 去重与谱系 | 并查集仅归并同文件或同 SHA-256 副本内的重叠引文，跨版本严禁混并；重复文件全部保留；`Supersedes` 图跑三色深搜与 Kahn 拓扑检环 |
+| 关联与检索 | 笔记必带 `category_basis`；关联边须满足共享高区分词 `>=2` 或 Jaccard `>=0.15` 且出边 `<=3`；问答以权威版为主并披露被取代旧版，无据问题诚实拒答 |
 
-- **适用**：多格式文献批注锚定、元数据出处溯源、重复下载与版本链治理、异常隔离恢复以及带原文逐字回链的检索问答。
-- **不适用**：联网查询外部数据库或 DOI、代替作者撰写文献综述、对纯扫描件或手写墨迹猜测 OCR 文本、虚构私有 Zotero 链接或库外原件路径。
-- **按需查阅**（仅遇边缘情形时打开，无需预先通读）：
-  - `references/anchors-and-lineage.md`：PDF 双栏分栏与无文本层规则、纯标准库 DOCX 解析、元数据置信度分级、精确去重与防环版本图。
-  - `references/contract-and-gates.md`：运行时 `output_contract` 动态映射、状态枚举保真、数字与引文核验及 `22,528 B` 无损压缩。
+## 标准四步闭环（严控 5–8 轮完成）
+**硬性禁令**：禁止读取、grep、cat 或检查本技能 `scripts/` 与 `annot_lineage_engine/` 的 Python 源码，亦避免运行零散目录探查命令；严格按下列四步执行：
 
-## 五步精简执行规范
-
-严格按以下五步顺序完成，**全程禁止执行 `ls`、`cat`、`wc`、`find`、`tail`、`python3 -c` 等零散探查命令，禁止读取 `/skills/weekly-skill/scripts/*.py` 或 `marginkit/*.py` 源码，且禁止在同一轮同时写入报告与 `result.json`**：
-
-### 第 1 步：执行只读采集与谱系构建（`ingest`）
-运行单条命令完成盘点、权限记录、SHA-256 无损副本复制、多载体批注抽取、元数据溯源、去重与版本 DAG 及检索索引落地：
+### 步骤一：执行只读采集与谱系建模（`harvest`）
 ```bash
-python3 -B /skills/weekly-skill/scripts/run_skill_safe.py ingest --input /input --work /app/work --output /app/output
+python3 -B /skills/weekly-skill/scripts/run_skill_safe.py harvest --input /input --work /app/work --output /app/output
 ```
-该命令在健康输入下**不预先写出空的 `result.json`**，而是自动在 `/app/output/` 生成 `preserved_copies/` 校验副本与 `manifest.csv`、`metadata.json`、`annotations.jsonl`、`notes.jsonl`、`links.json`、`search-index.json`、`versions.json`、`operations.jsonl`，并在 `/app/work/` 生成单次即可完整通读、不会截断的中文总览 `/app/work/dossier.md` 与去重引文库 `/app/work/quotes_index.txt`。
+该命令在只读模式下完成全量字节哈希留档、副本验证拷贝、多载体批注与头部元数据提取、同源并查集去重、`Supersedes` 防环拓扑分析、笔记关联与检索初稿，并按契约声明自动落盘报告路径文件，stdout 仅输出不超过 `2 KB` 的 JSON 摘要。
 
-### 第 2 步：单轮通读简报与引文库（读完立即动笔）
-在同一轮并行调用 `read_file` 读取 `/app/work/dossier.md` 与 `/app/work/quotes_index.txt`。两份文件已完整汇总全部文件哈希、权限、元数据出处、批注锚点、版本拓扑、异常隔离、工单检索命中及运行时 `output_contract` 根键清单，**读完后直接进入第 3 步，不再做任何额外探查**。
+### 步骤二：并行查阅简报与逐字引文库
+同轮并行读取 `/app/work/dossier.md`、`/app/work/quotes_index.txt` 与 `/input/case.json`（按需附读 `/input/task.md`）。简报涵盖全库哈希、权限模式、批注色彩与定位锚点、版本拓扑角色、异常清单及逐题检索证据，通读后直接撰写交付文件。
 
-### 第 3 步：独立写出中文策展复核报告（单次 `write_file`）
-单独调用一次 `write_file` 写出 `/app/output/curation-report.md`（若 `output_contract` 声明了其他路径文件名，按声明文件名写入）。报告使用自然中文，依次覆盖：
-1. **文件盘点、权限与只读副本核验**：逐项给出相对路径、载体、字节数、权限位、SHA-256 前缀、归档副本路径及源/副本哈希一致证明。
-2. **多载体批注锚点与元数据出处**：区分高亮、划线、删除线、页边批注、自由文本、手写墨迹与网页摘录，保留原始页码、坐标/段落/行号与颜色；列出各文档元数据来源与置信度，缺失项标明 `null`/`unknown`。
-3. **笔记结构化、受控关联与版本谱系**：展示 1:1 笔记分类线索与受控知识边（共享高区分词 `>= 2` 或 Jaccard `>= 0.15`，每条最多 `3` 出边）；说明精确重复簇（全保留不删除）、防环版本拓扑序（`dag_acyclic`）与跨版本 `work_id` 承继边界（绝不合并不同版本引文或改写旧版页码）。
-4. **异常隔离与可操作恢复路径**：列出损坏、零字节、加密或无文本层文件的故障诊断与恢复步骤，零臆造正文。
-5. **工单逐题回链答复与召回局限**：权威版本优先作答并披露旧版差异，每条论断附精确逐字引文与定位；对语料无证据问题诚实拒答，并说明离线倒排检索的召回不足与误召回应对。
+### 步骤三：分轮写入中文报告与精准 `result.json`
+1. 单独写入契约声明的报告文件（如 `output_contract` 中 `curation_report_path` 指定的文件，默认 `/app/output/curation-report.md`），用简明中文汇总：文件盘点与副本哈希一致性、批注类型/色彩/定位锚点、结构化笔记分类依据与受控关联边、重复簇保留与防环版本谱系（区分 `authoritative`、`duplicate_of_authoritative` 与 `superseded` 角色）、异常隔离恢复方案以及逐题检索答复与旧版披露。
+2. 随后单独写入 `/app/output/result.json`：核对并完善全部检索问答条目（从 `dossier.md` 与 `quotes_index.txt` 原样复制逐字引文，汇总权威定稿的多项数值与修正原因，对语料外问题严格保留 `insufficient_evidence` 与 `citations: []`），确保所有契约根键、`*_path` 路径字面值及 `object`/`array[object]` 容器类型零错位，整体 UTF-8 体积控制在 `18,000 B` 内。
 
-### 第 4 步：独立写出结构化交付 `/app/output/result.json`（单次 `write_file`）
-在下一轮单独调用 `write_file` 写出 `/app/output/result.json`，满足：
-- **契约根键镜像**：`case_id` 与输入一致，`output_contract` 全部键直接置于 JSON 根层，不隐藏在嵌套子键下；核心主键必须有实质内容，仅当真实异常/冲突/重复为零时对应列表可为 `[]`。
-- **状态准确**：严格匹配 `output_contract["status"]` 声明枚举，健康可读工单优先设为 `"answered"`（仅当契约明确限定其他成功词如 `"complete"`/`"success"` 时对应映射，**严禁在正常案例下无故降级为 `"partial"`**）。
-- **逐字与数字守恒**：所有引文字段直接原样复制自 `/app/work/quotes_index.txt`（保留原语种、数字与标点），论断中的全部数据数字须可在引文或原文中核对；库外无证据问题标 `"epistemic_status": "insufficient_evidence"` 且 `"citations": []`。
-- **体积自律**：中文说明保持每条 1–2 句精炼表达，使 `result.json` 原始 UTF-8 体积控制在 `22,528 B` 以内。
-
-### 第 5 步：执行非阻塞终审收敛（`finalize --autofix`）并结束
-运行单条终审命令：
+### 步骤四：自动核验与收敛收尾（`finalize --autofix`）
 ```bash
 python3 -B /skills/weekly-skill/scripts/run_skill_safe.py finalize --input /input --work /app/work --output /app/output --autofix
 ```
-终审器恒返回退出码 `0`：自动将误放嵌套层的契约键提升至根层、对齐运行时 `status` 枚举、补齐缺失契约键或声明路径文件、将相似度 `>= 0.88` 的轻度偏差引文对齐至原文逐字片段、复核数字依据与 `/input` 运行前后哈希零改动，并在超 `22,528 B` 时保护全部引文、哈希、坐标与路径实施无损压缩。看到 `"ok": true` 后**立即停止工具调用**，返回简明中文摘要。
+终审器核查 `/input` 哈希零变更、镜像补齐全部契约声明的报告路径文件，自动提升误嵌套契约键、校正容器类型与 `status` 枚举（支持 `answered`/`complete` 等）、对齐漏填查询与无据拒答、将 `>=0.88` 近似引文校准回逐字原句，并在超限时无损压回 `18,000 B` 以内。stdout 出现 `"ok":true` 后立即停止工具调用并汇报简洁中文总结。
 
-## 核心红线与异常退路
-
-- **严禁编造**：绝不输出私有 `zotero://` 链接、语料外 DOI、不存在的原始 PDF 路径或编造评测分数；页码缺失记 `null`（严禁用序号冒充），类型缺失记 `unknown`，手写/无文本层记 `quote=null` 进 `unresolved`。
-- **输入异常恒安全**：当 `/input` 缺失、目录为空或 `case.json` 损坏时，工具链仍写出语法合法、状态诚实降级的 `result.json` 并以退出码 `0` 结束。
-- **离线自检与三态冒烟**：`python3 -B /skills/weekly-skill/scripts/run_skill_safe.py --selftest`（6 项内置离线自检）；三态入口 `python3 -B /skills/weekly-skill/scripts/run_skill_safe.py --case /input/case.json --output /app/output/result.json`。
+## 异常处理与离线自检
+- **受损/无文本/环路隔离**：损坏 JSON/DOCX/PDF、零字节文件、加密 PDF、无文本层扫描件及版本循环边均记录诊断与恢复步骤，保留原始字节副本不编造内容。
+- **单步直跑与三态兜底**：输入缺失、目录为空或 `case.json` 损坏时，使用 `--case <path> --output <result.json>` 同样以退出码 `0` 输出合法降级 `result.json`：
+```bash
+python3 -B /skills/weekly-skill/scripts/run_skill_safe.py --case /input/case.json --output /app/output/result.json
+```
+- **内置离线自检**：
+```bash
+python3 -B /skills/weekly-skill/scripts/run_skill_safe.py --selftest
+```
+- **最小调用示意（示例格式，非正式结果）**：给定含 `v1`/`v2` 修订文档与检索工单的目录，先跑 `harvest` 生成简报，再撰写报告与 `result.json`，最后运行 `finalize --autofix` 即可确认 `dag_acyclic: true`、`source_mutation: "none"` 及契约键完备。
