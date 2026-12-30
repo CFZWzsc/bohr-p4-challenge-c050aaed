@@ -1,0 +1,33 @@
+{
+  "case_id": "DEMO-ABYSSAL-CORAL-2026",
+  "task_instruction": "对 /input 中的 9 份深海冷水珊瑚（Lophelia pertusa）古海洋学阅读资料库执行只读批注策展与版本谱系整理：完成全量文件盘点与 SHA-256 副本校验；抽取 Markdown、JSON 批注导出、HTML 网页剪藏与 BibTeX 中的高亮、颜色标签、页边批注与元数据；利用并查集识别精确重复副本与别名，利用三色深搜与 Kahn 拓扑排序裁定 v1->v2 取代谱系；隔离损坏 JSON 与零字节存根并提供可操作恢复步骤；用自然中文撰写策展报告 /app/output/annotation-curation-report.md 并交付紧凑且契约根键齐全的 /app/output/result.json，逐题提供逐字原文引文并对库外无据提问诚实拒答。",
+  "queries": [
+    {
+      "query_id": "Q1",
+      "question": "在权威定稿版（v2）中，罗科尔海槽冷水珊瑚（Lophelia pertusa）的校准钙化速率与文石饱和度阈值（Omega_arag）分别是多少？与被取代的 v1 草稿版有何差异，修正原因是什么？"
+    },
+    {
+      "query_id": "Q2",
+      "question": "根据阅读器 JSON 批注导出与 HTML 网页剪藏，冷水珊瑚铀系定年（U-Th）在 14.5 ka BP 期间的测定精度，以及末次冰消期中层水碳十四储库年龄（radiocarbon reservoir age）与通风滞后时间分别是多少？"
+    },
+    {
+      "query_id": "Q3",
+      "question": "火星杰泽罗陨石坑（Jezero Crater）浅表卤水中高氯酸镁的冬季结晶温度实测值是多少？",
+      "answerable": false
+    }
+  ],
+  "output_contract": {
+    "case_id": "string",
+    "status": "answered | insufficient_evidence | partial | failed",
+    "curation_report_path": {
+      "type": "path",
+      "value": "annotation-curation-report.md"
+    },
+    "vault_file_inventory": "9 份输入文件的只读盘点台账、SHA-256、归档副本路径与校验状态（array[object]）",
+    "annotation_and_note_ledger": "多载体提取的批注锚点、结构化笔记分类依据与受控知识关联摘要（object 或 array[object]）",
+    "duplicate_and_version_lineage": "精确重复与别名簇、防环 DAG 版本拓扑序、dag_acyclic 验证与跨版本承继说明（object）",
+    "quarantine_and_recovery": "隔离异常文件清单、诊断原因与恢复操作步骤（array[object]）",
+    "retrieval_qa_results": "Q1、Q2、Q3 逐题检索结果、逐字原文引文定位及库外拒答声明（array[object]）",
+    "verification_and_audit_summary": "输入只读守恒、副本一致性、检索边界与不确定性审核总结（object）"
+  }
+}

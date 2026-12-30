@@ -1,0 +1,23 @@
+{
+  "demo_notice": "Synthetic cold-water coral paleoceanography reading-notes fixture for offline interface testing.",
+  "metadata": {
+    "collection": "North Atlantic Rockall Trough Coral Calcification Reading Archive (Synthetic Demo)",
+    "year": 2025
+  },
+  "administrative_notes": [
+    {
+      "source_doc": "notes/rockall_coral_calcification_v1_draft.md",
+      "target_doc": "notes/rockall_coral_calcification_v2_final.md",
+      "relation": "superseded_by",
+      "note": "v2 定稿扣除微钻孔生物侵蚀孔隙率偏差后修正了钙化速率与文石饱和度阈值，正式取代 v1 草稿；旧版留档不删。"
+    }
+  ],
+  "aliases": [
+    {
+      "alias": "notes/rockall_coral_calcification_v2_copy.md",
+      "canonical": "notes/rockall_coral_calcification_v2_final.md",
+      "relation": "alias_of",
+      "note": "合作者重命名保存的逐字节一致副本，按只读零删除原则全部保留。"
+    }
+  ]
+}

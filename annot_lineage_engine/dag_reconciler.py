@@ -62,13 +62,14 @@ class LineageSummary:
 
 
 RE_VERSION_STEM = re.compile(
-    r"^(?P<base>.+?)[_\-\s]+(?:v(?P<vnum>\d+(?:\.\d+)?)|rev(?P<rnum>\d+)|"
-    r"(?P<stage>draft|final|revised|copy|dup|backup))(?P<rest>(?:[_\-\s]+(?:draft|final|copy|dup|revised|v\d+))*)$",
+    r"^(?P<base>.+?)[_\-\s]+(?:v(?P<vnum>\d+(?:\.\d+)?)|(?:rev|r)(?P<rnum>\d+)|"
+    r"(?P<stage>draft|preprint|final|revised|published|copy|dup|backup))"
+    r"(?P<rest>(?:[_\-\s]+(?:draft|preprint|final|copy|dup|revised|published|v\d+))*)$",
     re.IGNORECASE,
 )
 RE_NUMBER_UNIT = re.compile(
     r"\b(\d+(?:\.\d+)?(?:\s*\+/-\s*\d+(?:\.\d+)?)?)\s*"
-    r"(mg/m[2²]/yr|ug/m[2²]/yr|g/cm[3³]|kg/m[3³]|mmol/kg|umol/kg|nmol/kg|"
+    r"(mg/m[2²]/yr|ug/m[2²]/yr|g/cm[3³]|kg/m[3³]|mmol/kg|umol/kg|nmol/kg|umol/m[2²]/d|"
     r"mg/L|ug/L|ppbv|ppmv|ppm|ppb|ka\s*BP|yr|wt%|%|°C|C|K|MPa|kPa|bar|m|km|cm|mm|nm|pH)\b"
 )
 
@@ -164,7 +165,12 @@ class LineageDagEngine:
     def reconcile(self) -> LineageSummary:
         metadata_map = self._compile_metadata_by_path()
         dup_groups = self._group_exact_duplicates()
-        edges = self._build_directed_edges()
+        canonical_of = {
+            member: dg.canonical_path
+            for dg in dup_groups
+            for member in dg.member_paths
+        }
+        edges = self._build_directed_edges(canonical_of)
 
         adj: dict[str, list[str]] = {p: [] for p in self.all_paths}
         for edge in edges:
@@ -233,7 +239,7 @@ class LineageDagEngine:
     def _group_exact_duplicates(self) -> list[DuplicateGroup]:
         by_sha: dict[str, list[str]] = defaultdict(list)
         for entry in self.outcome.entries:
-            if entry.sha256 and entry.size_bytes > 0:
+            if entry.sha256 and entry.size_bytes > 0 and not entry.read_truncated:
                 by_sha[entry.sha256].append(entry.rel_path)
 
         groups: list[DuplicateGroup] = []
@@ -245,8 +251,9 @@ class LineageDagEngine:
             ordered = sorted(
                 paths,
                 key=lambda p: (
-                    1 if re.search(r"(?:copy|dup|backup)", p, re.IGNORECASE) else 0,
-                    0 if re.search(r"final", p, re.IGNORECASE) else 1,
+                    1 if re.search(r"(?:copy|dup|backup|alias)", p, re.IGNORECASE) else 0,
+                    0 if re.search(r"final|published", p, re.IGNORECASE) else 1,
+                    len(p),
                     p,
                 ),
             )
@@ -260,13 +267,16 @@ class LineageDagEngine:
             )
         return groups
 
-    def _build_directed_edges(self) -> list[LineageEdge]:
+    def _build_directed_edges(self, canonical_of: dict[str, str] | None = None) -> list[LineageEdge]:
+        canon_map = canonical_of or {}
         edge_acc: dict[tuple[str, str], dict[str, Any]] = {}
 
         def _add(older: str, newer: str, relation: str, prov: str, note: str) -> None:
-            if older == newer:
+            older_c = canon_map.get(older, older)
+            newer_c = canon_map.get(newer, newer)
+            if older_c == newer_c:
                 return
-            key = (older, newer)
+            key = (older_c, newer_c)
             bucket = edge_acc.setdefault(key, {"relation": relation, "provs": [], "notes": []})
             if prov and prov not in bucket["provs"]:
                 bucket["provs"].append(prov)
@@ -286,13 +296,14 @@ class LineageDagEngine:
                     hint.get("note") or "",
                 )
 
-        # 2. Conservative filename stem version heuristic (only when SHA differs and no explicit reverse edge)
-        stem_buckets: dict[tuple[str, str], list[tuple[tuple[int, float, int], str]]] = defaultdict(list)
+        # 2. Conservative filename stem version heuristic (only when SHA differs, non-truncated, and no reverse edge)
+        stem_buckets: dict[tuple[str, str, str], list[tuple[tuple[int, float, int], str]]] = defaultdict(list)
         for p in self.all_paths:
             entry = self.entries_by_path[p]
-            if entry.size_bytes == 0:
+            if entry.size_bytes == 0 or entry.read_truncated:
                 continue
             parent = Path(p).parent.as_posix()
+            ext = Path(p).suffix.lower()
             stem = Path(p).stem
             m = RE_VERSION_STEM.match(stem)
             if not m:
@@ -302,9 +313,12 @@ class LineageDagEngine:
             low_stem = stem.lower()
             if "copy" in low_stem or "dup" in low_stem:
                 continue
-            stage_rank = 2 if "final" in low_stem else (1 if "revised" in low_stem else 0)
+            stage_rank = (
+                3 if "published" in low_stem
+                else (2 if "final" in low_stem else (1 if "revised" in low_stem else 0))
+            )
             has_num = 1 if (m.group("vnum") or m.group("rnum")) else 0
-            stem_buckets[(parent, base)].append(((has_num, vnum, stage_rank), p))
+            stem_buckets[(parent, ext, base)].append(((has_num, vnum, stage_rank), p))
 
         for _, members in sorted(stem_buckets.items()):
             if len(members) < 2:
@@ -553,6 +567,36 @@ class LineageDagEngine:
                         "resolution": entry["resolution"],
                     }
                 )
+
+        # Flag same-stem + same-extension files across directories with different SHA-256 and no revision markers/edges
+        edge_pairs = {(e.older_path, e.newer_path) for e in edges} | {(e.newer_path, e.older_path) for e in edges}
+        stem_ext_groups: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for p in self.all_paths:
+            ent = self.entries_by_path[p]
+            if ent.size_bytes == 0 or ent.read_truncated or ent.status != "ok":
+                continue
+            stem_norm = re.sub(r"[_\-\s]+", "_", Path(p).stem.lower()).strip("_")
+            if RE_VERSION_STEM.match(Path(p).stem):
+                continue
+            stem_ext_groups[(stem_norm, Path(p).suffix.lower())].append(p)
+
+        for (stem_norm, ext), members in sorted(stem_ext_groups.items()):
+            if len(members) < 2:
+                continue
+            distinct_shas = {self.entries_by_path[m].sha256 for m in members if self.entries_by_path[m].sha256}
+            if len(distinct_shas) < 2:
+                continue
+            linked = any((a, b) in edge_pairs for i, a in enumerate(members) for b in members[i + 1 :])
+            if not linked:
+                item = {
+                    "entry_kind": "stem_ambiguity",
+                    "work_id": work_id_by_path.get(members[0], "W0000"),
+                    "files": sorted(members),
+                    "detail": f"Multiple distinct files share stem '{stem_norm}{ext}' without revision markers or administrative lineage notes.",
+                    "resolution": "Kept separate without forced merging; verify provenance manually.",
+                }
+                conflicts.append(item)
+                vc_entries.append(item)
 
         # Also check intra-file conflicting metadata declarations (skip multi-entry BibTeX bibliographies)
         for rel, fmeta in sorted(metadata_map.items()):

@@ -1,5 +1,5 @@
 skill:
-  name: literature-annotation-lineage-curator
+  name: corpus-marginalia-lineage-curator
   entrypoint: scripts/run_skill_safe.py
   runtime: python3
   min_python: "3.10"
@@ -11,13 +11,41 @@ engine_modules:
   - annot_lineage_engine/dag_reconciler.py
   - annot_lineage_engine/quote_coalescer.py
   - annot_lineage_engine/ledger_verifier.py
+reference_guides:
+  - references/carrier-anchors-spec.md
+  - references/lineage-graph-rules.md
+  - references/retrieval-evidence-policy.md
+  - references/contract-audit-protocol.md
 optional_readers_guarded:
-  - pymupdf
-  - pypdf
+  - name: fitz
+    role: native PDF annotation and dual-column coordinate clip reader
+    fallback: pypdf -> stdlib FlateDecode dictionary scanner
+  - name: pypdf
+    role: secondary PDF annotation dictionary reader
+    fallback: stdlib FlateDecode dictionary scanner
+  - name: yaml
+    role: optional YAML sidecar metadata reader
+    fallback: stdlib header key-value text inspection
 mounts:
   input_readonly: /input
   work_scratch: /app/work
   output_deliverables: /app/output
 limits:
-  result_json_max_bytes: 18000
+  result_json_max_bytes: 19000
   stdout_summary_max_bytes: 2000
+  max_scan_files: 400
+  max_dir_depth: 24
+  text_read_cap_bytes: 4194304
+  binary_inspect_cap_bytes: 33554432
+deliverables:
+  - result.json
+  - curation-report.md
+  - run-review.md
+  - manifest.csv
+  - metadata.json
+  - annotations.jsonl
+  - notes.jsonl
+  - links.json
+  - search-index.json
+  - versions.json
+  - operations.jsonl

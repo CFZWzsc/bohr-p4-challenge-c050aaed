@@ -51,14 +51,14 @@ def _load_case_json(case_path: Path) -> tuple[dict[str, Any] | None, str, str]:
     if not case_path.is_file():
         return None, "missing_case", "unknown-case"
     try:
-        loaded = json.loads(case_path.read_text(encoding="utf-8"))
+        loaded = json.loads(case_path.read_text(encoding="utf-8-sig"))
     except (json.JSONDecodeError, OSError):
         return None, "malformed_case", "malformed-case"
     if not isinstance(loaded, dict):
         return None, "malformed_case", "malformed-case"
     if not loaded:
         return {}, "empty_case", "empty-case"
-    cid = str(loaded.get("case_id") or "unspecified-case").strip() or "unspecified-case"
+    cid = str(loaded.get("case_id") or loaded.get("id") or "unspecified-case").strip() or "unspecified-case"
     return loaded, "valid_case", cid
 
 
@@ -243,8 +243,13 @@ def _build_minimal_docx(target: Path) -> None:
         "<w:body><w:p>"
         '<w:commentRangeStart w:id="1"/>'
         '<w:r><w:rPr><w:highlight w:val="yellow"/></w:rPr>'
-        "<w:t>Basalt core permeability reached 4.2e-14 m2.</w:t></w:r>"
+        "<w:t>Basalt core permeability reached </w:t></w:r>"
+        '<w:r><w:rPr><w:highlight w:val="yellow"/></w:rPr>'
+        "<w:t>4.2e-14 m2.</w:t></w:r>"
         '<w:commentRangeEnd w:id="1"/>'
+        "</w:p><w:p>"
+        '<w:r><w:rPr><w:u w:val="single"/></w:rPr>'
+        "<w:t>Argon closure temperature remained 285 C across all aliquots.</w:t></w:r>"
         "</w:p></w:body></w:document>"
     )
     comments_xml = (
@@ -279,13 +284,13 @@ def run_selftest() -> int:
         (docs / "note_v2_final.md").write_text(
             "# Core Flow Final\nVersion: v2\nAuthors: Lin, Park\nYear: 2024\n"
             "Supersedes: docs/note_v1_draft.md\n\n"
-            "==Calibrated methane flux reached 8.4 mmol/kg at 82 C.==\n"
-            '- [Highlight|Yellow] "Calibrated methane flux reached 8.4 mmol/kg at 82 C." -- Verified benchmark.\n',
+            "==Recalibrated methane flux reached 8.4 mmol/kg at 82 C.==\n"
+            '- [Highlight|Yellow] "Recalibrated methane flux reached 8.4 mmol/kg at 82 C." -- Verified benchmark.\n',
             encoding="utf-8",
         )
         # 2. Exact byte-duplicate copy to verify Union-Find & duplicate retention
         (docs / "note_v2_copy.md").write_bytes((docs / "note_v2_final.md").read_bytes())
-        # 3. Minimal DOCX with word/comments.xml + w:highlight
+        # 3. Minimal DOCX with word/comments.xml + w:highlight (split runs) + w:u (underline)
         _build_minimal_docx(docs / "core_commented.docx")
         # 4. case.json with Q1 (supported) + Q2 (NO_EVIDENCE)
         (in_dir / "case.json").write_text(
@@ -314,12 +319,19 @@ def run_selftest() -> int:
         res_obj = json.loads((out_dir / "result.json").read_text(encoding="utf-8"))
 
         checks["normal_status_complete"] = res_obj.get("status") == "complete"
-        checks["compact_under_18kb"] = f_res["result_bytes"] <= RESULT_BYTE_CEILING
+        checks["compact_under_ceiling"] = f_res["result_bytes"] <= RESULT_BYTE_CEILING
         checks["dag_acyclic_and_edges"] = bool(f_res["dag_acyclic"]) and h_res["counts"]["version_edges"] >= 1
         checks["dup_cluster_detected"] = h_res["counts"]["duplicates"] == 1
-        checks["docx_comments_extracted"] = any(
-            n.get("source_file") == "docs/core_commented.docx" for n in res_obj.get("structured_knowledge_notes", [])
+        docx_notes = [n for n in res_obj.get("structured_knowledge_notes", []) if n.get("source_file") == "docs/core_commented.docx"]
+        checks["docx_highlight_underline_comments"] = (
+            any(n.get("type") == "underline" for n in docx_notes)
+            and any("4.2e-14 m2" in (n.get("verbatim_quote") or "") for n in docx_notes)
         )
+        recal_notes = [
+            n for n in res_obj.get("structured_knowledge_notes", [])
+            if "Recalibrated methane flux" in (n.get("verbatim_quote") or "")
+        ]
+        checks["recalibrated_not_open_doubt"] = bool(recal_notes) and recal_notes[0].get("category") != "open_doubt"
         qa_map = {q["query_id"]: q for q in res_obj.get("retrieval_qa_results", [])}
         checks["q1_supported_q2_no_evidence"] = (
             qa_map.get("Q1", {}).get("epistemic_status") == "supported"
@@ -328,7 +340,64 @@ def run_selftest() -> int:
         )
         checks["immutability_verified"] = f_res["source_mutation"] == "none"
 
-        # 5. Cycle detection test
+        # 5. Path-typed contract + Chinese (object) + answered enum + multi-entry .bib + corrupt JSON + 0B quarantine + bloat compaction
+        adv_in = root / "adv_in"
+        adv_in.mkdir()
+        (adv_in / "refs.bib").write_text(
+            "@article{a2024,\n  author = {Alpha, A.},\n  year = {2024},\n  title = {First Paper}\n}\n\n"
+            "@article{b2025,\n  author = {Beta, B.},\n  year = {2025},\n  title = {Second Paper}\n}\n",
+            encoding="utf-8",
+        )
+        (adv_in / "notes.md").write_text(
+            "# Notes\n==Recalibrated aragonite threshold reached 1.32 at 920 m depth.== 【批注：权威定稿结论】\n",
+            encoding="utf-8",
+        )
+        (adv_in / "broken.json").write_text("{bad json\n", encoding="utf-8")
+        (adv_in / "empty.txt").write_bytes(b"")
+        (adv_in / "case.json").write_text(
+            json.dumps(
+                {
+                    "case_id": "selftest-adv",
+                    "output_contract": {
+                        "case_id": "string",
+                        "status": "answered | insufficient_evidence | partial | failed",
+                        "curation_report_path": {"type": "path", "value": "annotation-curation-report.md"},
+                        "duplicate_and_version_lineage": "谱系汇总（object）",
+                        "quarantine_and_recovery": "隔离清单（array[object]）",
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        adv_out = root / "adv_out"
+        adv_work = root / "adv_work"
+        run_harvest(adv_in, adv_in / "case.json", adv_work, adv_out, adv_out / "result.json")
+        # Inject bloated non-contract field & misnested key to test hoisting + compaction
+        bloat_res = {
+            "case_id": "selftest-adv",
+            "status": "partial",
+            "data": {"duplicate_and_version_lineage": {"dag_acyclic": True}},
+            "extra_padding": "x" * 26000,
+        }
+        (adv_out / "result.json").write_text(json.dumps(bloat_res), encoding="utf-8")
+        adv_fin = run_finalize(adv_in, adv_in / "case.json", adv_work, adv_out, adv_out / "result.json", autofix=True)
+        adv_obj = json.loads((adv_out / "result.json").read_text(encoding="utf-8"))
+        js_specs = parse_output_contract(
+            {"output_contract": {"properties": {"a": {"type": "object"}}, "required": ["a", "b"]}}
+        )
+        checks["contract_path_answered_bib_compact"] = (
+            adv_obj.get("status") == "answered"
+            and adv_obj.get("curation_report_path") == "annotation-curation-report.md"
+            and (adv_out / "annotation-curation-report.md").is_file()
+            and (adv_out / "run-review.md").is_file()
+            and isinstance(adv_obj.get("duplicate_and_version_lineage"), dict)
+            and len(adv_obj.get("quarantine_and_recovery", [])) == 2
+            and adv_fin["result_bytes"] <= RESULT_BYTE_CEILING
+            and [s.name for s in js_specs] == ["a", "b"]
+        )
+
+        # 6. Cycle detection test
         cyc_in = root / "cyc_in"
         cyc_in.mkdir()
         (cyc_in / "a.md").write_text("Version: v1\nSupersedes: b.md\n==Alpha claim==\n", encoding="utf-8")
@@ -337,7 +406,7 @@ def run_selftest() -> int:
         cyc_res = run_harvest(cyc_in, cyc_in / "case.json", root / "cyc_w", root / "cyc_o", root / "cyc_o" / "result.json")
         checks["cycle_detected_honestly"] = (cyc_res["dag_acyclic"] is False) and (cyc_res["status"] == "partial")
 
-        # 6. Missing & Empty states exit cleanly
+        # 7. Missing & Empty states exit cleanly
         miss_res = run_harvest(root / "missing", root / "missing" / "case.json", root / "mw", root / "mo", root / "mo" / "result.json")
         emp_in = root / "empty_in"
         emp_in.mkdir()
@@ -354,7 +423,7 @@ def run_selftest() -> int:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Literature annotation & version lineage curator CLI")
-    parser.add_argument("command", nargs="?", choices=("harvest", "finalize"), default=None)
+    parser.add_argument("command", nargs="?", choices=("harvest", "finalize", "audit"), default=None)
     parser.add_argument("--input", dest="input_dir", default=None, help="Read-only input directory")
     parser.add_argument("--case", dest="case_path", default=None, help="Path to case.json")
     parser.add_argument("--work", dest="work_dir", default=None, help="Working directory for briefs & snapshots")
@@ -376,7 +445,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "harvest":
             summary = run_harvest(input_dir, case_path, work_dir, output_dir, result_path)
-        elif args.command == "finalize":
+        elif args.command in {"finalize", "audit"}:
             summary = run_finalize(input_dir, case_path, work_dir, output_dir, result_path, autofix=args.autofix)
         else:
             # Direct one-shot mode (--case / --input): harvest + finalize autofix

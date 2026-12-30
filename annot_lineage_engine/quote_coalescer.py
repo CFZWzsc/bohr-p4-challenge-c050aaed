@@ -26,6 +26,7 @@ class CanonicalQuote:
     source_rel: str
     work_id: str
     version_role: str
+    version_continuity: str
     page: int | None
     locator: str
     verbatim_quote: str
@@ -43,6 +44,7 @@ class StructuredNote:
     annotation_ids: tuple[str, ...]
     work_id: str
     version_role: str
+    version_continuity: str
     source_rel: str
     page: int | None
     locator: str
@@ -160,6 +162,18 @@ BILINGUAL_TERM_BRIDGES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("温度", ("temperature",)),
     ("沃斯托克", ("vostok",)),
     ("古菌", ("archaea", "rrna", "16s")),
+    ("珊瑚", ("coral", "lophelia", "scleractinian")),
+    ("钙化", ("calcification", "skeletal", "accretion")),
+    ("文石", ("aragonite", "saturation", "omega")),
+    ("饱和度", ("saturation", "omega", "threshold")),
+    ("储库", ("reservoir", "radiocarbon", "ventilation")),
+    ("碳十四", ("radiocarbon", "14c", "reservoir")),
+    ("铀系", ("u-th", "uranium", "thorium", "dating")),
+    ("定年", ("dating", "chronology", "age")),
+    ("深度", ("depth", "bathymetry")),
+    ("精度", ("precision", "accuracy", "uncertainty")),
+    ("阈值", ("threshold", "horizon")),
+    ("火星", ("mars", "martian", "perchlorate")),
 )
 
 RE_VERSION_INTENT = re.compile(
@@ -353,7 +367,8 @@ class QuoteCoalescerEngine:
 
         clusters = dsu.clusters()
         ordered_groups = sorted(clusters.values(), key=lambda idxs: (quoted_anchors[idxs[0]].source_rel, idxs[0]))
-        canonical_list: list[CanonicalQuote] = []
+        draft_records: list[dict[str, Any]] = []
+        auth_quotes_by_wid: dict[str, list[str]] = defaultdict(list)
 
         for q_idx, member_idxs in enumerate(ordered_groups, start=1):
             members = [quoted_anchors[idx] for idx in member_idxs]
@@ -373,20 +388,65 @@ class QuoteCoalescerEngine:
             notes_tuple = tuple(dict.fromkeys(m.margin_note for m in members if m.margin_note))
             tags_tuple = tuple(dict.fromkeys(t for m in members for t in m.tags))
             src = self._canonical_dup_path.get(best.source_rel, best.source_rel)
+            wid = self.lineage.work_id_by_path.get(src, "W0000")
+            role = self.lineage.role_by_path.get(src, VersionRole.STANDALONE.value)
+            vquote = best.verbatim_quote or ""
+            if role == VersionRole.AUTHORITATIVE.value and vquote:
+                auth_quotes_by_wid[wid].append(vquote.lower())
+            draft_records.append(
+                {
+                    "quote_id": f"Q{q_idx:04d}",
+                    "source_rel": src,
+                    "work_id": wid,
+                    "version_role": role,
+                    "page": best.page,
+                    "locator": best.locator,
+                    "verbatim_quote": vquote,
+                    "primary_kind": primary_kind,
+                    "color": primary_color,
+                    "member_anchor_ids": tuple(m.anchor_id for m in members),
+                    "margin_notes": notes_tuple,
+                    "tags": tags_tuple,
+                }
+            )
+
+        canonical_list: list[CanonicalQuote] = []
+        for rec in draft_records:
+            role = rec["version_role"]
+            if role == VersionRole.AUTHORITATIVE.value:
+                continuity = "authoritative"
+            elif role in {VersionRole.DUPLICATE.value, VersionRole.DUPLICATE_OF_AUTHORITATIVE.value}:
+                continuity = "duplicate_copy"
+            elif role == VersionRole.SUPERSEDED.value:
+                auth_targets = auth_quotes_by_wid.get(rec["work_id"], [])
+                q_low = rec["verbatim_quote"].lower()
+                if q_low and auth_targets:
+                    best_sim = max(SequenceMatcher(None, q_low, t).ratio() for t in auth_targets)
+                    continuity = (
+                        "carried_forward"
+                        if best_sim >= 0.90
+                        else ("revised_in_newer_version" if best_sim >= 0.55 else "superseded")
+                    )
+                else:
+                    continuity = "superseded"
+            else:
+                continuity = "standalone"
+
             canonical_list.append(
                 CanonicalQuote(
-                    quote_id=f"Q{q_idx:04d}",
-                    source_rel=src,
-                    work_id=self.lineage.work_id_by_path.get(src, "W0000"),
-                    version_role=self.lineage.role_by_path.get(src, VersionRole.STANDALONE.value),
-                    page=best.page,
-                    locator=best.locator,
-                    verbatim_quote=best.verbatim_quote or "",
-                    primary_kind=primary_kind,
-                    color=primary_color,
-                    member_anchor_ids=tuple(m.anchor_id for m in members),
-                    margin_notes=notes_tuple,
-                    tags=tags_tuple,
+                    quote_id=rec["quote_id"],
+                    source_rel=rec["source_rel"],
+                    work_id=rec["work_id"],
+                    version_role=role,
+                    version_continuity=continuity,
+                    page=rec["page"],
+                    locator=rec["locator"],
+                    verbatim_quote=rec["verbatim_quote"],
+                    primary_kind=rec["primary_kind"],
+                    color=rec["color"],
+                    member_anchor_ids=rec["member_anchor_ids"],
+                    margin_notes=rec["margin_notes"],
+                    tags=rec["tags"],
                 )
             )
         return canonical_list
@@ -405,6 +465,7 @@ class QuoteCoalescerEngine:
                     annotation_ids=cq.member_anchor_ids,
                     work_id=cq.work_id,
                     version_role=cq.version_role,
+                    version_continuity=cq.version_continuity,
                     source_rel=cq.source_rel,
                     page=cq.page,
                     locator=cq.locator,
@@ -476,29 +537,57 @@ class QuoteCoalescerEngine:
             final_edges.extend(ranked)
         return final_edges
 
-    @staticmethod
-    def _build_inverted_index(notes: list[StructuredNote]) -> dict[str, Any]:
+    def _build_inverted_index(self, notes: list[StructuredNote]) -> dict[str, Any]:
         by_term: dict[str, list[str]] = defaultdict(list)
         by_color: dict[str, list[str]] = defaultdict(list)
         by_kind: dict[str, list[str]] = defaultdict(list)
         by_source: dict[str, list[str]] = defaultdict(list)
         by_work: dict[str, list[str]] = defaultdict(list)
+        by_tag: dict[str, list[str]] = defaultdict(list)
+        by_year: dict[str, list[str]] = defaultdict(list)
+        note_lookup: dict[str, dict[str, Any]] = {}
 
         for n in notes:
+            file_meta = self.lineage.metadata_by_path.get(n.source_rel, {})
+            year_val = file_meta.get("year", {}).get("value")
+            note_lookup[n.note_id] = {
+                "annotation_ids": list(n.annotation_ids),
+                "source_file": n.source_rel,
+                "work_id": n.work_id,
+                "page": n.page,
+                "locator": n.locator,
+                "category": n.category,
+                "version_role": n.version_role,
+                "version_continuity": n.version_continuity,
+                "year": year_val,
+            }
             for tok in sorted(extract_domain_tokens(f"{n.verbatim_quote} {n.margin_note or ''}")):
                 by_term[tok].append(n.note_id)
             if n.color:
                 by_color[n.color].append(n.note_id)
+            for tg in n.tags:
+                by_tag[tg].append(n.note_id)
+            if year_val:
+                by_year[str(year_val)].append(n.note_id)
             by_kind[n.kind].append(n.note_id)
             by_source[n.source_rel].append(n.note_id)
             by_work[n.work_id].append(n.note_id)
 
         return {
+            "term_count": len(by_term),
+            "note_count": len(notes),
+            "note_lookup": note_lookup,
             "terms": {k: sorted(set(v)) for k, v in sorted(by_term.items())},
             "colors": {k: sorted(set(v)) for k, v in sorted(by_color.items())},
             "kinds": {k: sorted(set(v)) for k, v in sorted(by_kind.items())},
             "sources": {k: sorted(set(v)) for k, v in sorted(by_source.items())},
             "works": {k: sorted(set(v)) for k, v in sorted(by_work.items())},
+            "tags": {k: sorted(set(v)) for k, v in sorted(by_tag.items())},
+            "years": {k: sorted(set(v)) for k, v in sorted(by_year.items())},
+            "retrieval_diagnostics": {
+                "recall_gap_mitigation": "倒排词项保留中英文原形并内置科学双语桥接词；如遇生僻缩写或未收录同义词，请联合检索原文英文词形与文献 work_id。",
+                "false_positive_mitigation": "知识边须满足共享高区分词>=2或Jaccard>=0.15且单节点出边<=3；检索问答结合专名与科学实体覆盖门控，库外实体强制 NO_EVIDENCE 拒答。",
+            },
         }
 
     @staticmethod
@@ -640,7 +729,7 @@ class QuoteCoalescerEngine:
             best_cand = None
             best_gain = (0, 0.0)
             for cand in pool:
-                if cand[3].note_id in used_ids or cand[0] < 0.45:
+                if cand[3].note_id in used_ids or cand[0] < 0.22:
                     continue
                 new_toks = (cand[4] - {"v1", "v2", "draft", "final"}) - covered_tokens
                 min_needed = 3 if (version_focused and top_is_auth and cand[3].work_id != top_work_id) else 2
@@ -741,7 +830,7 @@ def write_work_briefs(
     for cq in bundle.canonical_quotes:
         q_lines.append(
             f"{cq.quote_id} | {cq.source_rel} | {cq.locator} | role={cq.version_role} | "
-            f"kind={cq.primary_kind} | color={cq.color or 'null'} | \"{cq.verbatim_quote}\""
+            f"continuity={cq.version_continuity} | kind={cq.primary_kind} | color={cq.color or 'null'} | \"{cq.verbatim_quote}\""
         )
     (work_dir / "quotes_index.txt").write_text("\n".join(q_lines) + "\n", encoding="utf-8")
 
@@ -750,6 +839,8 @@ def write_work_briefs(
         f"# 批注盘点与谱系策展简报（case_id: {case_id}）",
         f"- 推荐状态（status）：`{recommended_status}`",
         f"- 统计：文件={len(outcome.entries)} | 原始批注={len(outcome.anchors)} | 归并引文={len(bundle.canonical_quotes)} | 笔记={len(bundle.notes)} | 关联边={len(bundle.links)} | 版本边={len(lineage.edges)} | 重复簇={len(lineage.duplicate_groups)} | DAG无环={lineage.dag_acyclic} | 跳过={len(outcome.skipped)} | 未解决={len(outcome.unresolved)}",
+        f"- 上限触发（caps）：{outcome.caps_triggered if outcome.caps_triggered else 'none'}",
+        "- 撰稿提示：报告与分析采用自然中文，所有 `verbatim_quote`/`quote` 原样逐字复制自下方或 `quotes_index.txt`，库外无据题严格返回 `insufficient_evidence` 与 `citations: []`。",
         "",
         "## 1. 文件盘点与 SHA-256 副本",
     ]
@@ -757,14 +848,14 @@ def write_work_briefs(
         role = lineage.role_by_path.get(e.rel_path, "standalone")
         wid = lineage.work_id_by_path.get(e.rel_path, "W0000")
         d_lines.append(
-            f"- `{e.rel_path}` | {e.carrier} | {e.size_bytes}B | mode={e.mode_octal} | sha256=`{(e.sha256 or 'null')[:16]}` | work={wid}({role}) | copy_ok={e.copy_verified} | status={e.status}"
+            f"- `{e.rel_path}` | {e.carrier} | {e.size_bytes}B (read={e.bytes_inspected}B, trunc={e.read_truncated}) | mode={e.mode_octal} | sha256=`{(e.sha256 or 'null')[:16]}` | work={wid}({role}) | copy_ok={e.copy_verified} | status={e.status}"
         )
 
     d_lines.append("")
     d_lines.append("## 2. 结构化笔记与逐字引文")
     for n in bundle.notes:
         d_lines.append(
-            f"- `{n.note_id}` ({n.category} / {n.category_basis}) | `{n.source_rel}` `{n.locator}` | role={n.version_role} | kind={n.kind} | color={n.color or 'null'} | 逐字引文：\"{n.verbatim_quote}\""
+            f"- `{n.note_id}` ({n.category} / {n.category_basis}) | `{n.source_rel}` `{n.locator}` | role={n.version_role}({n.version_continuity}) | kind={n.kind} | color={n.color or 'null'} | 逐字引文：\"{n.verbatim_quote}\""
             + (f" | 批注备注：{n.margin_note}" if n.margin_note else "")
         )
 

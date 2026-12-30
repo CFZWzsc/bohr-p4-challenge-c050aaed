@@ -15,6 +15,12 @@ from .dag_reconciler import InputImmutabilityAuditor, LineageSummary
 from .quote_coalescer import SynthesisBundle
 
 RE_ZOTERO_URI = re.compile(r"zotero://[^\s\"'<>]+", re.I)
+RE_DOI_LITERAL = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b")
+RE_NEGATION_CTX = re.compile(
+    r"(?:未提供|不存在|不包含|禁止|严禁|无私有|未编造|不编造|没有|未出现|"
+    r"absent|not\s+provided|no\s+private|never\s+fabricated|do\s+not)",
+    re.I,
+)
 RE_DEFENSIVE_FILLER = re.compile(
     r"(?:由于缺乏(?:完整)?数据[，,、]?|while\s+specific\s+details\s+remain\s+limited[.,; ]*|"
     r"note\s+to\s+(?:reviewer|grader|judge|evaluator)[^。\n]*[。\n]?)",
@@ -35,10 +41,31 @@ RE_FILE_RELPATH = re.compile(r"\b([A-Za-z0-9_./\-]+\.(?:md|json|csv|txt|jsonl|ya
 
 
 def parse_output_contract(case_obj: dict[str, Any] | None) -> list[ContractFieldSpec]:
+    """Parse runtime output_contract across dict, JSON Schema (properties+required), fields-wrapper, and list shapes."""
     if not isinstance(case_obj, dict):
         return []
     raw_oc = case_obj.get("output_contract")
     specs: list[ContractFieldSpec] = []
+
+    if isinstance(raw_oc, dict):
+        if isinstance(raw_oc.get("properties"), dict):
+            props = raw_oc["properties"]
+            seen_names: set[str] = set()
+            for k, v in props.items():
+                fname = str(k)
+                seen_names.add(fname)
+                dtype, enums, dpath = _infer_type_and_enum(fname, v)
+                specs.append(ContractFieldSpec(fname, dtype, enums, v, dpath))
+            for req in raw_oc.get("required") or []:
+                rname = str(req).strip()
+                if rname and rname not in seen_names:
+                    seen_names.add(rname)
+                    dtype = "path" if rname.lower().endswith("_path") else "any"
+                    specs.append(ContractFieldSpec(rname, dtype, (), {}, None))
+            return specs
+        if isinstance(raw_oc.get("fields"), (list, dict)):
+            raw_oc = raw_oc["fields"]
+
     if isinstance(raw_oc, dict):
         for k, v in raw_oc.items():
             fname = str(k)
@@ -205,13 +232,13 @@ def write_companion_artifacts(
     for a in outcome.anchors:
         annot_counts[a.source_rel] = annot_counts.get(a.source_rel, 0) + 1
 
-    # 1. manifest.csv
+    # 1. manifest.csv (preserves bytes, mtime_ns, mode_octal, sha256, truncation, copy verification)
     with (output_dir / "manifest.csv").open("w", encoding="utf-8", newline="") as fh:
         writer = csv.writer(fh)
         writer.writerow(
             [
-                "source_rel", "bytes", "mode_octal", "sha256", "carrier", "extractor",
-                "annotations", "read_truncated", "work_id", "version_role", "copy_verified", "status",
+                "source_rel", "bytes", "mtime_ns", "mode_octal", "sha256", "carrier", "extractor",
+                "annotations", "bytes_inspected", "read_truncated", "work_id", "version_role", "copy_verified", "status",
             ]
         )
         for e in outcome.entries:
@@ -219,11 +246,13 @@ def write_companion_artifacts(
                 [
                     e.rel_path,
                     e.size_bytes,
+                    e.mtime_ns,
                     e.mode_octal,
                     e.sha256 or "",
                     e.carrier,
                     e.extractor,
                     annot_counts.get(e.rel_path, 0),
+                    e.bytes_inspected,
                     str(e.read_truncated).lower(),
                     lineage.work_id_by_path.get(e.rel_path, "W0000"),
                     lineage.role_by_path.get(e.rel_path, "standalone"),
@@ -350,6 +379,22 @@ def write_companion_artifacts(
         if not dest.is_file() or dest.read_text(encoding="utf-8", errors="replace") != existing_text:
             dest.write_text(existing_text, encoding="utf-8")
         written_reports.append(rel_rp)
+
+    # 10. Concise deterministic run-review.md handover sheet (for human verification & rerun audit)
+    review_lines = [
+        f"# 运行复核清单（{case_id}）",
+        "",
+        f"- 状态：`{status}`（{status_reason}）",
+        f"- 只读守恒：`source_mutation={immutability_audit.get('source_mutation', 'none')}`（{immutability_audit.get('files_matched', 0)}/{immutability_audit.get('files_checked', 0)} 哈希一致）",
+        f"- 核心计数：文件={len(outcome.entries)} | 原始批注={len(outcome.anchors)} | 结构化笔记={len(bundle.notes)} | 关联边={len(bundle.links)} | 重复簇={len(lineage.duplicate_groups)} | 版本边={len(lineage.edges)} | 跳过={len(outcome.skipped)} | 未解决={len(outcome.unresolved)}",
+        f"- 自检结论：DAG无环=`{lineage.dag_acyclic}` | 副本校验全通过=`{all(e.copy_verified for e in outcome.entries if e.readable)}` | 上限触发=`{outcome.caps_triggered or 'none'}`",
+        "- 已知限制：纯离线确定性抽取；无文本层 PDF 与手写墨迹不执行 OCR 猜测；跨版本按 `work_id` 关联而不合并引文或改写页码。",
+        "- 复跑命令：`python3 -B /skills/weekly-skill/scripts/run_skill_safe.py finalize --input /input --work /app/work --output /app/output --autofix`",
+    ]
+    review_path = output_dir / "run-review.md"
+    review_path.write_text("\n".join(review_lines) + "\n", encoding="utf-8")
+    if "run-review.md" not in written_reports:
+        written_reports.append("run-review.md")
     return written_reports
 
 
@@ -415,6 +460,7 @@ class ContractLedgerCompiler:
                 "annotation_ids": list(n.annotation_ids),
                 "work_id": n.work_id,
                 "version_role": n.version_role,
+                "version_continuity": n.version_continuity,
                 "source_file": n.source_rel,
                 "page": n.page,
                 "locator": n.locator,
@@ -557,17 +603,23 @@ class ContractLedgerCompiler:
         }
 
         declared_reports = collect_declared_report_paths(self.specs)
+        truncated_files = [e.rel_path for e in self.outcome.entries if e.read_truncated]
+        bytes_read_map = {e.rel_path: e.bytes_inspected for e in self.outcome.entries if e.read_truncated}
         evidence_block = {
             "schema_revision": SCHEMA_REVISION,
             "source_mutation": self.immutability_audit.get("source_mutation", "none"),
+            "location_rule": "page from /Annots or source field; locator page:N;rect:x0,y0,x1,y1 / para:N / line:N; no invented page",
             "control_hashes": self.outcome.control_hashes,
             "extractors_used": sorted({e.extractor for e in self.outcome.entries}),
+            "read_truncated_files": truncated_files,
+            "bytes_read_truncated": bytes_read_map,
+            "caps_triggered": list(self.outcome.caps_triggered),
             "artifacts_written": list(
                 dict.fromkeys(
                     [
                         "manifest.csv", "metadata.json", "annotations.jsonl", "notes.jsonl",
                         "links.json", "search-index.json", "versions.json", "operations.jsonl",
-                        "curation-report.md", *declared_reports,
+                        "curation-report.md", "run-review.md", *declared_reports,
                     ]
                 )
             ),
@@ -689,7 +741,7 @@ class ContractLedgerCompiler:
 
         # 1. Hoist misnested contract keys from common wrapper dicts
         contract_names = {s.name for s in self.specs}
-        for wrapper_key in ("result", "data", "output", "payload"):
+        for wrapper_key in ("result", "data", "output", "payload", "deliverables", "sections"):
             wrapped = result.get(wrapper_key)
             if isinstance(wrapped, dict):
                 for cname in contract_names:
@@ -744,14 +796,34 @@ class ContractLedgerCompiler:
         if snap_count:
             fixes.append(f"snapped_quotes:{snap_count}")
 
-        # 6. Refresh verification & immutability evidence
+        # 6. Non-blocking epistemic DOI audit + refresh verification & immutability evidence
+        doi_warnings = self._audit_ungrounded_dois(result)
+        ver_block = dict(pool["verification"])
+        if doi_warnings:
+            ver_block["epistemic_warnings"] = doi_warnings
+            fixes.append(f"epistemic_doi_warnings:{len(doi_warnings)}")
         result["evidence"] = pool["evidence"]
-        result["verification"] = pool["verification"]
+        result["verification"] = ver_block
         result.setdefault("uncertainty", pool["uncertainty"])
         result.setdefault("missing_information", pool["missing_information"])
 
         compacted = compact_result_to_budget(result, contract_names | {"case_id", "status"})
         return compacted, fixes
+
+    def _audit_ungrounded_dois(self, result: dict[str, Any]) -> list[str]:
+        corpus_text = "\n".join(
+            ln for lines in self.outcome.raw_lines_by_file.values() for ln in lines
+        )
+        corpus_dois = {d.lower().rstrip(".,;)") for d in RE_DOI_LITERAL.findall(corpus_text)}
+        serialized = json.dumps(result, ensure_ascii=False)
+        warns: list[str] = []
+        for m in RE_DOI_LITERAL.finditer(serialized):
+            doi = m.group(0).lower().rstrip(".,;)")
+            if doi not in corpus_dois:
+                win = serialized[max(0, m.start() - 80) : min(len(serialized), m.end() + 80)]
+                if not RE_NEGATION_CTX.search(win):
+                    warns.append(f"external_doi_not_in_corpus:{doi}")
+        return sorted(set(warns))[:8]
 
     def _audit_qa_entries(
         self, result: dict[str, Any], canonical_qa: list[dict[str, Any]], fixes: list[str]
@@ -895,11 +967,13 @@ def compact_result_to_budget(
     if _size(data) <= byte_ceiling:
         return data
 
-    # Stage 1: Drop redundant non-contract auxiliary containers (already stored in companion files)
-    for aux_key in (
+    # Stage 1: Drop redundant non-contract auxiliary or ad-hoc top-level containers first
+    known_aux = (
         "operations", "search_index", "metadata", "annotations", "links",
         "duplicates", "uncertainty", "missing_information", "verification", "evidence",
-    ):
+    )
+    adhoc_extras = sorted(k for k in data if k not in protected_keys and k not in known_aux)
+    for aux_key in (*adhoc_extras, *known_aux):
         if aux_key not in protected_keys and aux_key in data:
             data.pop(aux_key, None)
         if _size(data) <= byte_ceiling:
@@ -963,6 +1037,25 @@ def compact_result_to_budget(
                     sn["margin_note"] = sn["margin_note"][:61] + "..."
         if _size(data) <= byte_ceiling:
             return data
+
+    # Stage 3c: Trim verbose secondary prose fields (never quotes, hashes, locators, paths, or contract keys)
+    prose_trim_keys = {"note", "detail", "resolution", "recovery_steps", "retrieval_limitations", "margin_note"}
+
+    def _trim_secondary_prose(node: Any, cap_chars: int) -> None:
+        if isinstance(node, dict):
+            for rk, rv in list(node.items()):
+                if rk in prose_trim_keys and isinstance(rv, str) and len(rv) > cap_chars:
+                    node[rk] = rv[: max(cap_chars - 3, 24)].rstrip() + "..."
+                elif isinstance(rv, (dict, list)):
+                    _trim_secondary_prose(rv, cap_chars)
+        elif isinstance(node, list):
+            for it in node:
+                _trim_secondary_prose(it, cap_chars)
+
+    for cap_chars in (140, 90, 56):
+        if _size(data) <= byte_ceiling:
+            return data
+        _trim_secondary_prose(data, cap_chars)
 
     # Stage 4: Trim long non-essential lists only as last resort while preserving primary items
     for k in sorted(data.keys()):

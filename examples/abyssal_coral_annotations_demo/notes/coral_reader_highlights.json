@@ -1,0 +1,39 @@
+{
+  "export_tool": "offline-annot-exporter-v2",
+  "metadata": {
+    "title": "Deglacial U-Th Dating and Radiocarbon Reservoir Notes for North Atlantic Corals",
+    "year": 2024
+  },
+  "annotations": [
+    {
+      "type": "highlight",
+      "color": [0.98, 0.88, 0.22],
+      "page": 5,
+      "bbox": [64.2, 488.0, 522.6, 518.5],
+      "quote": "Multi-collector ICP-MS U-Th dating of pristine Lophelia pertusa calices achieved 45 +/- 12 yr precision at 14.5 ka BP after oxidative cleaning.",
+      "note": "方法与核心结论：MC-ICP-MS 铀系定年在 14.5 ka BP 达到 45 ± 12 年测定精度，可作为深海通风定年基准。",
+      "author": "MarineCurator",
+      "tags": ["U-Th", "MC-ICP-MS", "14.5ka"]
+    },
+    {
+      "type": "underline",
+      "color": [0.16, 0.49, 0.86],
+      "page": 8,
+      "bbox": [70.0, 312.5, 504.0, 336.0],
+      "quote": "Paired U-Th and AMS radiocarbon measurements constrain intermediate-water ventilation shifts at 900 m depth without benthic foraminiferal bioturbation.",
+      "note": "方法要点：配对铀系与加速器质谱碳十四测年避免了底栖有孔虫生物扰动误差。",
+      "author": "MarineCurator",
+      "tags": ["radiocarbon", "ventilation", "method"]
+    },
+    {
+      "type": "margin_note",
+      "color": [0.88, 0.22, 0.24],
+      "page": 11,
+      "bbox": [308.0, 396.0, 516.0, 428.0],
+      "quote": "Detrital 232Th correction becomes critical whenever initial 230Th/232Th activity ratios drop below 20 in ferromanganese-coated specimens.",
+      "note": "待验证疑点：铁锰氧化物包壳样本的碎屑 232Th 校正仍需结合网页剪藏储库年龄核对。",
+      "author": "MarineCurator",
+      "tags": ["detrital-Th", "uncertainty"]
+    }
+  ]
+}

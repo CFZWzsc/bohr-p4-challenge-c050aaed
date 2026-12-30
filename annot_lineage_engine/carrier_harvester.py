@@ -11,11 +11,19 @@ import shutil
 import stat
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from enum import Enum
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Iterator
+
+from . import (
+    BINARY_INSPECT_CAP_BYTES,
+    MAX_DIR_DEPTH,
+    MAX_SCAN_FILES,
+    TEXT_READ_CAP_BYTES,
+)
 
 try:
     import fitz  # type: ignore
@@ -27,11 +35,18 @@ try:
 except ImportError:
     pypdf = None
 
+try:
+    import yaml  # type: ignore
+except ImportError:
+    yaml = None
+
 
 class CarrierKind(str, Enum):
     MARKDOWN = "markdown"
     TEXT = "plain_text"
     JSON = "json"
+    JSONL = "jsonl"
+    YAML = "yaml"
     CSV = "tabular_csv"
     HTML = "html_clipping"
     BIBTEX = "bibtex"
@@ -91,6 +106,7 @@ class CorpusEntry:
     diagnostic: str | None = None
     recovery_hint: str | None = None
     line_count: int = 0
+    bytes_inspected: int = 0
 
 
 @dataclass(slots=True)
@@ -106,6 +122,7 @@ class HarvestOutcome:
     alias_hints: list[dict[str, str]] = field(default_factory=list)
     operations: list[dict[str, Any]] = field(default_factory=list)
     uncertainties: list[dict[str, Any]] = field(default_factory=list)
+    caps_triggered: list[str] = field(default_factory=list)
     control_hashes: dict[str, str] = field(default_factory=dict)
 
 
@@ -115,11 +132,15 @@ EXT_TO_CARRIER: dict[str, CarrierKind] = {
     ".txt": CarrierKind.TEXT,
     ".rst": CarrierKind.TEXT,
     ".json": CarrierKind.JSON,
+    ".jsonl": CarrierKind.JSONL,
+    ".yaml": CarrierKind.YAML,
+    ".yml": CarrierKind.YAML,
     ".csv": CarrierKind.CSV,
     ".tsv": CarrierKind.CSV,
     ".html": CarrierKind.HTML,
     ".htm": CarrierKind.HTML,
     ".bib": CarrierKind.BIBTEX,
+    ".bibtex": CarrierKind.BIBTEX,
     ".docx": CarrierKind.DOCX,
     ".pdf": CarrierKind.PDF,
 }
@@ -175,7 +196,10 @@ KIND_NORMALIZATION: dict[str, str] = {
 }
 
 RE_INLINE_HIGHLIGHT = re.compile(r"==([^=\n](?:.*?[^=\n])?)==")
-RE_INLINE_CN_NOTE = re.compile(r"[【\[]\s*(?:批注|注|Note)\s*[:：]\s*([^】\]\n]+)[】\]]", re.I)
+RE_INLINE_CN_NOTE = re.compile(
+    r"[【\[]\s*(?:批注|注|评论|疑点|Note|Margin|Comment|Doubt)\s*[:：]\s*([^】\]\n]+)[】\]]",
+    re.I,
+)
 RE_TAG_COLOR = re.compile(
     r"\[([A-Za-z\u4e00-\u9fff][A-Za-z0-9_\-\u4e00-\u9fff ]{0,32})\|"
     r"([A-Za-z0-9#_,.\-\u4e00-\u9fff ]{1,32})\]"
@@ -622,9 +646,41 @@ class DocxOoxmlParser:
         extracted_lines: list[str] = []
         has_page_markers = False
         current_page = 1
+        markup_found = 0
 
         for p_idx, para in enumerate(root.iter(f"{W_PREFIX}p"), start=1):
             para_buf: list[str] = []
+            # Merge adjacent same-markup runs within the same paragraph for clean quotes
+            pending_markup: tuple[str, str, str | None, int | None, list[str]] | None = None
+
+            def _flush_markup() -> None:
+                nonlocal pending_markup, markup_found
+                if pending_markup is None:
+                    return
+                m_kind, m_raw, m_color, m_page, chunks = pending_markup
+                pending_markup = None
+                joined = "".join(chunks).strip()
+                if not joined:
+                    return
+                markup_found += 1
+                loc = f"page:{m_page};para:{p_idx}" if m_page else f"para:{p_idx}"
+                ext_name = f"stdlib_ooxml_{m_kind}"
+                outcome.anchors.append(
+                    InkAnchor(
+                        anchor_id=ids.next_id(),
+                        source_rel=rel_path,
+                        carrier=CarrierKind.DOCX.value,
+                        extractor=ext_name,
+                        page=m_page,
+                        locator=loc,
+                        kind=m_kind,
+                        raw_kind=m_raw,
+                        color=m_color,
+                        verbatim_quote=joined,
+                        margin_note=None,
+                    )
+                )
+
             for child in para.iter():
                 tag = child.tag
                 if tag == f"{W_PREFIX}lastRenderedPageBreak":
@@ -650,51 +706,44 @@ class DocxOoxmlParser:
                     for buf in active_comments.values():
                         buf.append(run_text)
                     rpr = child.find(f"{W_PREFIX}rPr")
+                    run_sig: tuple[str, str, str | None] | None = None
                     if rpr is not None:
                         hl = rpr.find(f"{W_PREFIX}highlight")
                         st = rpr.find(f"{W_PREFIX}strike")
-                        if hl is not None and run_text.strip():
-                            color = hl.attrib.get(f"{W_PREFIX}val") or "unknown"
-                            page_val = current_page if has_page_markers else None
-                            loc = f"page:{page_val};para:{p_idx}" if page_val else f"para:{p_idx}"
-                            outcome.anchors.append(
-                                InkAnchor(
-                                    anchor_id=ids.next_id(),
-                                    source_rel=rel_path,
-                                    carrier=CarrierKind.DOCX.value,
-                                    extractor="stdlib_ooxml_highlight",
-                                    page=page_val,
-                                    locator=loc,
-                                    kind="highlight",
-                                    raw_kind="w:highlight",
-                                    color=color,
-                                    verbatim_quote=run_text.strip(),
-                                    margin_note=None,
-                                )
-                            )
-                        elif st is not None and run_text.strip():
-                            page_val = current_page if has_page_markers else None
-                            loc = f"page:{page_val};para:{p_idx}" if page_val else f"para:{p_idx}"
-                            outcome.anchors.append(
-                                InkAnchor(
-                                    anchor_id=ids.next_id(),
-                                    source_rel=rel_path,
-                                    carrier=CarrierKind.DOCX.value,
-                                    extractor="stdlib_ooxml_strike",
-                                    page=page_val,
-                                    locator=loc,
-                                    kind="strikeout",
-                                    raw_kind="w:strike",
-                                    color=None,
-                                    verbatim_quote=run_text.strip(),
-                                    margin_note=None,
-                                )
-                            )
+                        ul = rpr.find(f"{W_PREFIX}u")
+                        if hl is not None:
+                            run_sig = ("highlight", "w:highlight", hl.attrib.get(f"{W_PREFIX}val") or "unknown")
+                        elif st is not None and st.attrib.get(f"{W_PREFIX}val") != "0":
+                            run_sig = ("strikeout", "w:strike", None)
+                        elif ul is not None and (ul.attrib.get(f"{W_PREFIX}val") or "single").lower() != "none":
+                            run_sig = ("underline", "w:u", ul.attrib.get(f"{W_PREFIX}color") or None)
+                    if run_sig is not None:
+                        page_val = current_page if has_page_markers else None
+                        if (
+                            pending_markup is not None
+                            and pending_markup[:4] == (run_sig[0], run_sig[1], run_sig[2], page_val)
+                        ):
+                            pending_markup[4].append(run_text)
+                        else:
+                            _flush_markup()
+                            pending_markup = (run_sig[0], run_sig[1], run_sig[2], page_val, [run_text])
+                    else:
+                        _flush_markup()
+            _flush_markup()
             para_line = "".join(para_buf).strip()
             if para_line:
                 extracted_lines.append(para_line)
 
         outcome.raw_lines_by_file[rel_path] = extracted_lines
+        if markup_found == 0 and not comments_map:
+            outcome.uncertainties.append(
+                {
+                    "kind": "no_annotation_records_found",
+                    "item": rel_path,
+                    "detail": "DOCX contains neither word/comments.xml entries nor highlight/underline/strikeout runs.",
+                    "resolution": "Preserved full paragraph text without fabricating annotations.",
+                }
+            )
         for cid, meta in comments_map.items():
             anchor_text, p_idx, page_val = comment_anchors.get(cid, ("", 0, None))
             loc = f"para:{p_idx};comment:{cid}" if p_idx else f"word/comments.xml:id={cid}"
@@ -819,6 +868,7 @@ class PdfCarrierParser:
                     total_annots += 1
                     tinfo = annot.type or (0, "Unknown")
                     raw_kind = str(tinfo[1] if len(tinfo) > 1 else tinfo[0])
+                    norm_kind = normalize_kind(raw_kind)
                     rect = annot.rect
                     loc = f"page:{page_no};rect:{rect.x0:.1f},{rect.y0:.1f},{rect.x1:.1f},{rect.y1:.1f}"
                     colors = annot.colors or {}
@@ -826,29 +876,40 @@ class PdfCarrierParser:
                     info = annot.info or {}
                     note_txt = (info.get("content") or "").strip() or None
                     quote_txt: str | None = None
-                    if page_text_len > 0:
-                        verts = annot.vertices or []
-                        if verts and len(verts) >= 4:
-                            chunks: list[str] = []
-                            for q_i in range(0, len(verts) - 3, 4):
-                                q_rect = fitz.Quad(verts[q_i : q_i + 4]).rect
-                                piece = " ".join(page.get_textbox(q_rect).split())
-                                if piece:
-                                    chunks.append(piece)
-                            quote_txt = " ".join(chunks).strip() or None
-                        if not quote_txt:
-                            clipped = " ".join(page.get_textbox(rect).split()).strip()
-                            quote_txt = clipped or None
-
-                    issue = None if quote_txt else ("annotation_without_text_layer" if page_text_len == 0 else "annotation_empty_clip")
+                    if norm_kind == "handwritten_ink":
+                        issue = "handwritten_ink_no_ocr"
+                    else:
+                        if page_text_len > 0:
+                            verts = annot.vertices or []
+                            if verts and len(verts) >= 4:
+                                chunks: list[str] = []
+                                for q_i in range(0, len(verts) - 3, 4):
+                                    q_rect = fitz.Quad(verts[q_i : q_i + 4]).rect
+                                    piece = " ".join(page.get_textbox(q_rect).split())
+                                    if piece:
+                                        chunks.append(piece)
+                                quote_txt = " ".join(chunks).strip() or None
+                            if not quote_txt:
+                                clipped = " ".join(page.get_textbox(rect).split()).strip()
+                                quote_txt = clipped or None
+                        issue = (
+                            None
+                            if quote_txt
+                            else ("annotation_without_text_layer" if page_text_len == 0 else "annotation_empty_clip")
+                        )
                     if issue:
+                        detail_msg = (
+                            "Handwritten Ink annotation detected; quote kept null without OCR guessing."
+                            if issue == "handwritten_ink_no_ocr"
+                            else "PDF annotation lacks extractable text layer under coordinates; quote kept null without OCR guessing."
+                        )
                         outcome.unresolved.append(
                             {
                                 "source_file": rel_path,
                                 "page": page_no,
                                 "locator": loc,
                                 "kind": issue,
-                                "detail": "PDF annotation lacks extractable text layer under coordinates; quote kept null without OCR guessing.",
+                                "detail": detail_msg,
                                 "resolution": "Inspect page visually or supply OCR-layered PDF.",
                             }
                         )
@@ -860,7 +921,7 @@ class PdfCarrierParser:
                             extractor="pymupdf_fitz",
                             page=page_no,
                             locator=loc,
-                            kind=normalize_kind(raw_kind),
+                            kind=norm_kind,
                             raw_kind=raw_kind,
                             color=color_str,
                             verbatim_quote=quote_txt,
@@ -879,6 +940,15 @@ class PdfCarrierParser:
                         "kind": "scanned_pdf_no_text_layer",
                         "detail": "PDF contains zero text layer and zero annotation dictionaries.",
                         "resolution": "Preserve file hash and require external OCR before text extraction.",
+                    }
+                )
+            elif total_annots == 0:
+                outcome.uncertainties.append(
+                    {
+                        "kind": "pdf_without_annotation_objects",
+                        "item": rel_path,
+                        "detail": "PDF contains readable text layer but zero /Annots dictionaries.",
+                        "resolution": "Retained extracted text lines without fabricating annotations.",
                     }
                 )
             return ("pymupdf_fitz", "ok", None, None)
@@ -952,53 +1022,81 @@ class PdfCarrierParser:
         ids: _AnchorSequence,
         outcome: HarvestOutcome,
     ) -> tuple[str, str, str | None, str | None]:
-        blob = file_path.read_bytes()
-        if b"/Encrypt" in blob:
+        blob = file_path.read_bytes()[:BINARY_INSPECT_CAP_BYTES]
+        if b"/Encrypt" in blob[:8192] or b"/Encrypt" in blob[-8192:] or b"/Encrypt" in blob:
             return ("stdlib_pdf_scanner", "skipped", "encrypted_pdf_detected", "Provide unlocked PDF copy.")
+
+        # Collect raw PDF body plus bounded FlateDecode decompressed object streams
+        scan_buffers: list[bytes] = [blob]
+        stream_re = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.S)
+        inflated_total = 0
+        for sm in stream_re.finditer(blob):
+            if inflated_total >= 4 * 1024 * 1024:
+                break
+            chunk = sm.group(1)
+            try:
+                inflated = zlib.decompress(chunk)
+            except zlib.error:
+                continue
+            if b"/Subtype" in inflated:
+                scan_buffers.append(inflated[:512_000])
+                inflated_total += min(len(inflated), 512_000)
+
         found_any = False
-        for m in RE_PDF_ANNOT_SUBTYPE.finditer(blob):
-            found_any = True
-            raw_kind = m.group(1).decode("ascii", errors="ignore")
-            window = blob[max(0, m.start() - 200) : min(len(blob), m.end() + 450)]
-            cm = RE_PDF_CONTENTS.search(window)
-            rm = RE_PDF_RECT.search(window)
-            colm = RE_PDF_COLOR.search(window)
-            note = cm.group(1).decode("latin-1", errors="ignore").strip() if cm else None
-            loc = f"byte_offset:{m.start()}"
-            if rm:
-                nums = rm.group(1).decode("ascii", errors="ignore").split()
-                if len(nums) == 4:
-                    loc = f"rect:{','.join(nums)}"
-            color_str = None
-            if colm:
-                color_str = format_rgb_color([float(v) for v in colm.group(1).decode("ascii", errors="ignore").split()])
-            outcome.anchors.append(
-                InkAnchor(
-                    anchor_id=ids.next_id(),
-                    source_rel=rel_path,
-                    carrier=CarrierKind.PDF.value,
-                    extractor="stdlib_pdf_scanner",
-                    page=None,
-                    locator=loc,
-                    kind=normalize_kind(raw_kind),
-                    raw_kind=raw_kind,
-                    color=color_str,
-                    verbatim_quote=None,
-                    margin_note=note,
-                    evidence_state=EvidenceState.NOT_REPORTED.value,
-                    resolution_issue="stdlib_pdf_no_quad_text_clip",
+        seen_sig: set[tuple[str, str, str | None]] = set()
+        for buf_idx, buf in enumerate(scan_buffers):
+            for m in RE_PDF_ANNOT_SUBTYPE.finditer(buf):
+                raw_kind = m.group(1).decode("ascii", errors="ignore")
+                window = buf[max(0, m.start() - 200) : min(len(buf), m.end() + 450)]
+                cm = RE_PDF_CONTENTS.search(window)
+                rm = RE_PDF_RECT.search(window)
+                colm = RE_PDF_COLOR.search(window)
+                note = cm.group(1).decode("latin-1", errors="ignore").strip() if cm else None
+                loc = f"stream:{buf_idx};offset:{m.start()}" if buf_idx else f"byte_offset:{m.start()}"
+                if rm:
+                    nums = rm.group(1).decode("ascii", errors="ignore").split()
+                    if len(nums) == 4:
+                        loc = f"rect:{','.join(nums)}"
+                sig = (raw_kind, loc, note)
+                if sig in seen_sig:
+                    continue
+                seen_sig.add(sig)
+                found_any = True
+                color_str = None
+                if colm:
+                    try:
+                        color_str = format_rgb_color(
+                            [float(v) for v in colm.group(1).decode("ascii", errors="ignore").split()]
+                        )
+                    except ValueError:
+                        color_str = None
+                outcome.anchors.append(
+                    InkAnchor(
+                        anchor_id=ids.next_id(),
+                        source_rel=rel_path,
+                        carrier=CarrierKind.PDF.value,
+                        extractor="stdlib_pdf_flate_scanner",
+                        page=None,
+                        locator=loc,
+                        kind=normalize_kind(raw_kind),
+                        raw_kind=raw_kind,
+                        color=color_str,
+                        verbatim_quote=None,
+                        margin_note=note,
+                        evidence_state=EvidenceState.NOT_REPORTED.value,
+                        resolution_issue="stdlib_pdf_no_quad_text_clip",
+                    )
                 )
-            )
         if not found_any:
             outcome.uncertainties.append(
                 {
-                    "kind": "pdf_optional_parser_unavailable",
+                    "kind": "pdf_without_annotation_objects",
                     "item": rel_path,
-                    "detail": "Neither PyMuPDF (fitz) nor pypdf is installed; compressed PDF streams were not decoded.",
-                    "resolution": "Install pymupdf or pypdf for coordinate-level PDF text markup extraction.",
+                    "detail": "No /Subtype annotation objects found in raw or FlateDecode streams via stdlib scanner.",
+                    "resolution": "Install pymupdf or pypdf for full layout/quad inspection if annotations are encrypted or compressed in non-Flate streams.",
                 }
             )
-        return ("stdlib_pdf_scanner", "ok", None, None)
+        return ("stdlib_pdf_flate_scanner", "ok", None, None)
 
 
 class StructuredExportParser:
@@ -1020,29 +1118,133 @@ class StructuredExportParser:
         lines = raw_text.splitlines()
         outcome.raw_lines_by_file[rel_path] = lines
 
-        records: list[dict[str, Any]] = []
+        records: list[Any] = []
         if isinstance(payload, list):
-            records = [r for r in payload if isinstance(r, dict)]
+            records = list(payload)
         elif isinstance(payload, dict):
             cls._harvest_sidecar_aliases_and_meta(rel_path, payload, outcome)
-            for key in ("annotations", "highlights", "items", "notes", "marks", "records"):
+            for key in ("annotations", "highlights", "items", "notes", "marks", "records", "comments", "data"):
                 val = payload.get(key)
                 if isinstance(val, list):
-                    records.extend(r for r in val if isinstance(r, dict))
+                    records.extend(val)
 
+        cls._ingest_json_records(rel_path, records, "json_export_reader", CarrierKind.JSON, ids, outcome)
+        return ("ok", None, None)
+
+    @classmethod
+    def parse_jsonl(
+        cls, rel_path: str, raw_text: str, ids: _AnchorSequence, outcome: HarvestOutcome
+    ) -> tuple[str, str | None, str | None]:
+        lines = raw_text.splitlines()
+        outcome.raw_lines_by_file[rel_path] = lines
+        non_empty = [ln.strip() for ln in lines if ln.strip()]
+        if not non_empty:
+            return (
+                "skipped",
+                "empty_zero_byte_file",
+                "JSONL export contains only whitespace; re-export non-empty records.",
+            )
+        parsed_rows: list[Any] = []
+        bad_lines = 0
+        for ln in non_empty:
+            try:
+                parsed_rows.append(json.loads(ln))
+            except json.JSONDecodeError:
+                bad_lines += 1
+        if not parsed_rows:
+            return (
+                "skipped",
+                f"corrupted_jsonl:bad_lines={bad_lines}",
+                "Verify JSONL line syntax and re-export valid UTF-8 lines.",
+            )
+        if bad_lines:
+            outcome.uncertainties.append(
+                {
+                    "kind": "partial_corrupt_jsonl",
+                    "item": rel_path,
+                    "detail": f"Skipped {bad_lines} malformed line(s) while retaining {len(parsed_rows)} valid JSONL record(s).",
+                    "resolution": "Inspect malformed lines in preserved copy.",
+                }
+            )
+        cls._ingest_json_records(rel_path, parsed_rows, "jsonl_export_reader", CarrierKind.JSONL, ids, outcome)
+        return ("ok", None, None)
+
+    @classmethod
+    def parse_yaml(
+        cls, rel_path: str, raw_text: str, ids: _AnchorSequence, outcome: HarvestOutcome
+    ) -> tuple[str, str | None, str | None]:
+        lines = raw_text.splitlines()
+        outcome.raw_lines_by_file[rel_path] = lines
+        if yaml is not None:
+            try:
+                loaded = yaml.safe_load(raw_text)
+                if isinstance(loaded, dict):
+                    cls._harvest_sidecar_aliases_and_meta(rel_path, loaded, outcome)
+                    for key in ("annotations", "highlights", "items", "notes", "marks", "records", "comments"):
+                        val = loaded.get(key)
+                        if isinstance(val, list):
+                            cls._ingest_json_records(rel_path, val, "yaml_sidecar_reader", CarrierKind.YAML, ids, outcome)
+                    return ("ok", None, None)
+            except Exception as exc:
+                return (
+                    "skipped",
+                    f"corrupted_yaml:{type(exc).__name__}",
+                    "Verify YAML indentation and syntax while preserving original bytes.",
+                )
+        # Stdlib line-based key:value fallback when PyYAML is unavailable
+        MarkdownTextParser._harvest_headers(rel_path, lines, outcome)
+        return ("ok", None, None)
+
+    @classmethod
+    def _ingest_json_records(
+        cls,
+        rel_path: str,
+        records: list[Any],
+        extractor_name: str,
+        carrier: CarrierKind,
+        ids: _AnchorSequence,
+        outcome: HarvestOutcome,
+    ) -> None:
         for idx, rec in enumerate(records, start=1):
-            quote = cls._first_str(rec, ("verbatim_quote", "quote", "text", "excerpt", "passage", "content"))
-            note = cls._first_str(rec, ("note", "comment", "margin_note", "rationale", "body"))
+            if isinstance(rec, str) and rec.strip():
+                outcome.anchors.append(
+                    InkAnchor(
+                        anchor_id=ids.next_id(),
+                        source_rel=rel_path,
+                        carrier=carrier.value,
+                        extractor=extractor_name,
+                        page=None,
+                        locator=f"json:item:{idx}",
+                        kind="unknown",
+                        raw_kind="unknown",
+                        color=None,
+                        verbatim_quote=rec.strip(),
+                        margin_note=None,
+                    )
+                )
+                continue
+            if not isinstance(rec, dict):
+                continue
+            quote = cls._first_str(rec, ("verbatim_quote", "quote", "text", "excerpt", "passage", "content", "highlight"))
+            note = cls._first_str(rec, ("note", "comment", "margin_note", "annotation", "memo", "rationale", "body"))
             if not quote and not note:
                 continue
             raw_kind = cls._first_str(rec, ("type", "kind", "annotation_type", "category")) or "unknown"
-            color = format_rgb_color(rec.get("color") or rec.get("highlight_color"))
+            color = format_rgb_color(rec.get("color") or rec.get("colour") or rec.get("highlight_color"))
             page_raw = rec.get("page")
-            page_num = int(page_raw) if isinstance(page_raw, int) and not isinstance(page_raw, bool) and page_raw > 0 else None
+            if page_raw is None:
+                page_raw = rec.get("page_number")
+            if page_raw is None:
+                page_raw = rec.get("pageno")
+            page_num: int | None = None
+            if isinstance(page_raw, int) and not isinstance(page_raw, bool) and page_raw > 0:
+                page_num = page_raw
+            elif isinstance(page_raw, str) and page_raw.strip().isdigit() and int(page_raw.strip()) > 0:
+                page_num = int(page_raw.strip())
             src = cls._first_str(rec, ("source_file", "document", "file", "source")) or rel_path
-            loc = cls._first_str(rec, ("locator", "position"))
+            loc = cls._first_str(rec, ("locator", "position", "offset"))
             if not loc:
-                bbox = rec.get("bbox") or rec.get("rect")
+                bbox = rec.get("bbox") or rec.get("rect") or rec.get("rectangle")
                 if isinstance(bbox, list) and len(bbox) == 4 and all(isinstance(v, (int, float)) for v in bbox):
                     rect_s = ",".join(f"{float(v):.1f}" for v in bbox)
                     loc = f"page:{page_num};rect:{rect_s}" if page_num else f"rect:{rect_s}"
@@ -1054,8 +1256,8 @@ class StructuredExportParser:
                 InkAnchor(
                     anchor_id=ids.next_id(),
                     source_rel=src,
-                    carrier=CarrierKind.JSON.value,
-                    extractor="json_export_reader",
+                    carrier=carrier.value,
+                    extractor=extractor_name,
                     page=page_num,
                     locator=f"{rel_path}#{loc}" if src != rel_path else loc,
                     kind=normalize_kind(raw_kind),
@@ -1067,7 +1269,6 @@ class StructuredExportParser:
                     evidence_state=EvidenceState.REPORTED.value if quote else EvidenceState.NOT_REPORTED.value,
                 )
             )
-        return ("ok", None, None)
 
     @classmethod
     def _harvest_sidecar_aliases_and_meta(
@@ -1088,31 +1289,47 @@ class StructuredExportParser:
                     if fval and aval:
                         outcome.alias_hints.append({"file": fval, "alias": aval, "provenance": rel_path})
 
-        for vkey in ("administrative_notes", "version_notes", "supersessions"):
+        for vkey in ("administrative_notes", "version_notes", "supersessions", "lineage", "relations"):
             vlist = payload.get(vkey)
             if isinstance(vlist, list):
                 for item in vlist:
                     if isinstance(item, dict):
                         cls._collect_edge_dict(item, rel_path, outcome)
+            elif isinstance(vlist, dict):
+                for old_k, new_v in sorted(vlist.items()):
+                    if isinstance(new_v, str) and new_v.strip():
+                        outcome.supersedes_hints.append(
+                            {
+                                "older": str(old_k).strip(),
+                                "newer": new_v.strip(),
+                                "relation": "superseded_by",
+                                "provenance": rel_path,
+                                "note": "",
+                            }
+                        )
 
         meta_blk = payload.get("metadata")
+        target_rel = rel_path[:-len(".meta.json")] if rel_path.lower().endswith(".meta.json") else rel_path
         if isinstance(meta_blk, dict):
             for mk, mv in sorted(meta_blk.items()):
                 canonical = HEADER_KEY_ALIAS.get(str(mk).strip().lower())
                 if canonical and mv is not None and str(mv).strip():
                     outcome.meta_facts.append(
-                        MetaFact(canonical, str(mv).strip(), "json_sidecar_meta", "high", rel_path, f"{rel_path}:metadata.{mk}")
+                        MetaFact(canonical, str(mv).strip(), "sidecar", "high", target_rel, f"{rel_path}:metadata.{mk}")
                     )
 
     @classmethod
     def _collect_edge_dict(cls, item: dict[str, Any], provenance: str, outcome: HarvestOutcome) -> None:
-        rel = str(item.get("relation") or item.get("type") or "").strip().lower()
-        src = cls._first_str(item, ("source_doc", "source", "older_doc", "older", "from"))
-        dst = cls._first_str(item, ("target_doc", "target", "newer_doc", "newer", "to"))
+        rel = str(item.get("relation") or item.get("type") or item.get("kind") or "").strip().lower()
+        src = cls._first_str(item, ("source_doc", "source", "older_doc", "older", "old", "from"))
+        dst = cls._first_str(item, ("target_doc", "target", "newer_doc", "newer", "new", "to"))
         note = cls._first_str(item, ("note", "reason", "detail")) or ""
         if not src or not dst:
             return
-        if "superseded_by" in rel or "replaced_by" in rel or "older" in item or "older_doc" in item:
+        if rel in {"alias", "alias_of", "same_as", "duplicate_of"}:
+            outcome.alias_hints.append({"file": dst, "alias": src, "provenance": provenance})
+            return
+        if "superseded_by" in rel or "replaced_by" in rel or "revised_by" in rel or "older" in item or "older_doc" in item:
             older, newer = src, dst
         elif "supersedes" in rel or "replaces" in rel:
             older, newer = dst, src
@@ -1280,7 +1497,7 @@ class VaultHarvester:
             {"seq": self._op_seq, "phase": phase, "target": target, "action": action, "detail": detail}
         )
 
-    def _iter_sorted_paths(self) -> Iterator[tuple[str, Path]]:
+    def _iter_sorted_paths(self, outcome: HarvestOutcome) -> Iterator[tuple[str, Path]]:
         if not self.input_dir.is_dir():
             return
         collected: list[tuple[str, Path]] = []
@@ -1288,23 +1505,54 @@ class VaultHarvester:
             dir_names.sort()
             file_names.sort()
             root_path = Path(root_str)
-            # Prune symlinked directories without following them
+            rel_dir = root_path.relative_to(self.input_dir)
+            if len(rel_dir.parts) > MAX_DIR_DEPTH:
+                cap_tag = f"depth_cap:{rel_dir.as_posix()}"
+                outcome.caps_triggered.append(cap_tag)
+                outcome.skipped.append(
+                    {
+                        "source_file": rel_dir.as_posix(),
+                        "reason": "depth_cap",
+                        "recovery": f"Directory depth exceeds limit ({MAX_DIR_DEPTH}); flatten nested paths to inspect.",
+                    }
+                )
+                dir_names[:] = []
+                continue
+            # Prune hidden and symlinked directories without following them
             kept_dirs: list[str] = []
             for dname in dir_names:
                 dp = root_path / dname
-                if dname.startswith("."):
+                if dname.startswith(".") or dname == "__pycache__":
                     continue
                 if dp.is_symlink():
                     collected.append((dp.relative_to(self.input_dir).as_posix(), dp))
                     continue
                 kept_dirs.append(dname)
             dir_names[:] = kept_dirs
-            for fname in file_names:
-                if fname.startswith("."):
-                    continue
+            visible_files = [fn for fn in file_names if not fn.startswith(".")]
+            if not visible_files and not kept_dirs and root_path != self.input_dir:
+                outcome.skipped.append(
+                    {
+                        "source_file": rel_dir.as_posix(),
+                        "reason": "empty_directory",
+                        "recovery": "Empty subdirectory recorded for transparency; no files to ingest.",
+                    }
+                )
+            for fname in visible_files:
                 fp = root_path / fname
                 collected.append((fp.relative_to(self.input_dir).as_posix(), fp))
         collected.sort(key=lambda pair: pair[0])
+        if len(collected) > MAX_SCAN_FILES:
+            outcome.caps_triggered.append(f"file_cap_reached:{len(collected)}>{MAX_SCAN_FILES}")
+            for extra_rel, _ in collected[MAX_SCAN_FILES:]:
+                outcome.skipped.append(
+                    {
+                        "source_file": extra_rel,
+                        "reason": "file_cap_reached",
+                        "recovery": f"Exceeded per-run file inventory ceiling ({MAX_SCAN_FILES}); split batch to inspect remainder.",
+                    }
+                )
+            collected = collected[:MAX_SCAN_FILES]
         yield from collected
 
     def harvest(self, case_obj: dict[str, Any] | None = None) -> HarvestOutcome:
@@ -1320,7 +1568,7 @@ class VaultHarvester:
         if isinstance(case_obj, dict):
             StructuredExportParser._harvest_sidecar_aliases_and_meta("case.json", case_obj, outcome)
 
-        for rel_path, full_path in self._iter_sorted_paths():
+        for rel_path, full_path in self._iter_sorted_paths(outcome):
             if full_path.is_symlink():
                 outcome.skipped.append(
                     {
@@ -1441,37 +1689,65 @@ class VaultHarvester:
             self._log(outcome, "extract", rel_path, "empty_file", "Zero-byte file isolated without fabrication.")
             return
 
-        # Dispatch to carrier parser
+        # Dispatch to carrier parser with explicit size/truncation cap tracking
         extractor = carrier.value
         status = "ok"
         diag: str | None = None
         hint: str | None = None
         line_count = 0
+        cap_limit = BINARY_INSPECT_CAP_BYTES if carrier in {CarrierKind.PDF, CarrierKind.DOCX} else TEXT_READ_CAP_BYTES
+        read_truncated = size_bytes > cap_limit
+        bytes_inspected = min(size_bytes, cap_limit)
+        if read_truncated:
+            outcome.caps_triggered.append(f"read_truncated:{rel_path}")
+            outcome.uncertainties.append(
+                {
+                    "kind": "read_truncated",
+                    "item": rel_path,
+                    "detail": f"File size {size_bytes} B exceeds inspection cap ({cap_limit} B); inspected prefix {bytes_inspected} B only.",
+                    "resolution": "read_truncated=true; excluded from duplicate/version fingerprinting while preserving full raw copy.",
+                }
+            )
+
+        def _read_bounded_text(fp: Path) -> str:
+            with fp.open("rb") as fh:
+                blob = fh.read(cap_limit)
+            return blob.decode("utf-8-sig", errors="replace")
 
         match carrier:
             case CarrierKind.MARKDOWN | CarrierKind.TEXT:
-                raw_txt = full_path.read_text(encoding="utf-8", errors="replace")
+                raw_txt = _read_bounded_text(full_path)
                 lines = MarkdownTextParser.parse(rel_path, raw_txt, carrier, ids, outcome)
                 line_count = len(lines)
                 extractor = "markdown_text_parser"
             case CarrierKind.JSON:
-                raw_txt = full_path.read_text(encoding="utf-8", errors="replace")
+                raw_txt = _read_bounded_text(full_path)
                 status, diag, hint = StructuredExportParser.parse_json(rel_path, raw_txt, ids, outcome)
                 line_count = len(raw_txt.splitlines())
                 extractor = "json_export_reader"
+            case CarrierKind.JSONL:
+                raw_txt = _read_bounded_text(full_path)
+                status, diag, hint = StructuredExportParser.parse_jsonl(rel_path, raw_txt, ids, outcome)
+                line_count = len(raw_txt.splitlines())
+                extractor = "jsonl_export_reader"
+            case CarrierKind.YAML:
+                raw_txt = _read_bounded_text(full_path)
+                status, diag, hint = StructuredExportParser.parse_yaml(rel_path, raw_txt, ids, outcome)
+                line_count = len(raw_txt.splitlines())
+                extractor = "yaml_sidecar_reader"
             case CarrierKind.CSV:
-                raw_txt = full_path.read_text(encoding="utf-8", errors="replace")
+                raw_txt = _read_bounded_text(full_path)
                 delim = "\t" if full_path.suffix.lower() == ".tsv" else ","
                 status, diag, hint = StructuredExportParser.parse_csv(rel_path, raw_txt, delim, ids, outcome)
                 line_count = len(raw_txt.splitlines())
                 extractor = "csv_table_reader"
             case CarrierKind.HTML:
-                raw_txt = full_path.read_text(encoding="utf-8", errors="replace")
+                raw_txt = _read_bounded_text(full_path)
                 StructuredExportParser.parse_html(rel_path, raw_txt, ids, outcome)
                 line_count = len(raw_txt.splitlines())
                 extractor = "html_clipping_parser"
             case CarrierKind.BIBTEX:
-                raw_txt = full_path.read_text(encoding="utf-8", errors="replace")
+                raw_txt = _read_bounded_text(full_path)
                 StructuredExportParser.parse_bibtex(rel_path, raw_txt, ids, outcome)
                 line_count = len(raw_txt.splitlines())
                 extractor = "bibtex_parser"
@@ -1499,11 +1775,12 @@ class VaultHarvester:
             readable=True,
             preserved_copy=copy_rel,
             copy_verified=copy_ok,
-            read_truncated=False,
+            read_truncated=read_truncated,
             status=status,
             diagnostic=diag,
             recovery_hint=hint,
             line_count=line_count,
+            bytes_inspected=bytes_inspected,
         )
         outcome.entries.append(entry)
         if status != "ok":
