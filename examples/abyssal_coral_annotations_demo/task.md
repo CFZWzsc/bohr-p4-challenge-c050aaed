@@ -8,4 +8,4 @@
 2. **多载体批注锚定**：同步解析 Markdown 行内高亮、`[Type|Color]` 标签与中文页边批注、JSON 阅读器导出（页码/坐标/颜色）、HTML 网页剪藏以及多条目 BibTeX 书目。
 3. **重复保留与版本防环**：结合 `metadata_aliases.json` 与文档头 `Supersedes:` 声明，识别 `v2_final` 与 `v2_copy` 的重复簇（零删除），建立 `v1_draft -> v2_final` 无环有向边，保持各版本引文与行号独立。
 4. **异常隔离与诚实问答**：隔离损坏 JSON 与零字节存根并给出恢复步骤；Q1、Q2 以权威版本原文逐字回链作答并透明披露旧版草稿数值，Q3 对语料外火星问题诚实拒答（`insufficient_evidence` + `"citations": []`）。
-5. **中文报告与紧凑 JSON**：输出 `/app/output/annotation-curation-report.md` 与 `<= 19,000 B` 的 `/app/output/result.json`。
+5. **中文报告与紧凑 JSON**：输出单一主报告 `/app/output/annotation-curation-report.md` 与 `<= 16,500 B` 的 `/app/output/result.json`。

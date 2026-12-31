@@ -122,6 +122,7 @@ class HarvestOutcome:
     alias_hints: list[dict[str, str]] = field(default_factory=list)
     operations: list[dict[str, Any]] = field(default_factory=list)
     uncertainties: list[dict[str, Any]] = field(default_factory=list)
+    bibliography: list[dict[str, Any]] = field(default_factory=list)
     caps_triggered: list[str] = field(default_factory=list)
     control_hashes: dict[str, str] = field(default_factory=dict)
 
@@ -1443,11 +1444,18 @@ class StructuredExportParser:
             body = raw_text[em.end() : end_pos]
             cite_key = em.group(2).strip()
             base_line = raw_text[: em.start()].count("\n") + 1
+            bib_rec: dict[str, Any] = {
+                "key": cite_key,
+                "source_file": rel_path,
+                "locator": f"line:{base_line}",
+            }
             for fm in re.finditer(r"([A-Za-z_][A-Za-z0-9_\-]*)\s*=\s*(?:\{([^{}]*)\}|\"([^\"]*)\"|(\d{4}))", body):
                 k = fm.group(1).strip().lower()
                 val = (fm.group(2) or fm.group(3) or fm.group(4) or "").strip()
                 if not val:
                     continue
+                if k in {"author", "title", "journal", "year", "volume", "pages", "doi"}:
+                    bib_rec[k] = val
                 canonical = HEADER_KEY_ALIAS.get(k)
                 if canonical:
                     outcome.meta_facts.append(
@@ -1470,6 +1478,7 @@ class StructuredExportParser:
                             tags=(cite_key,),
                         )
                     )
+            outcome.bibliography.append(bib_rec)
 
     @staticmethod
     def _first_str(mapping: dict[str, Any], keys: tuple[str, ...]) -> str | None:
@@ -1485,11 +1494,21 @@ class VaultHarvester:
 
     CONTROL_NAMES = {"case.json", "task.md"}
 
-    def __init__(self, input_dir: Path, output_dir: Path) -> None:
+    def __init__(
+        self,
+        input_dir: Path,
+        output_dir: Path,
+        control_case_rel: str | None = None,
+    ) -> None:
         self.input_dir = input_dir
         self.output_dir = output_dir
         self.preserved_root = output_dir / "preserved_copies"
         self._op_seq = 0
+        self.control_names: set[str] = set(self.CONTROL_NAMES)
+        if control_case_rel:
+            cleaned = control_case_rel.strip().replace("\\", "/").lstrip("./")
+            if cleaned:
+                self.control_names.add(cleaned)
 
     def _log(self, outcome: HarvestOutcome, phase: str, target: str, action: str, detail: str) -> None:
         self._op_seq += 1
@@ -1580,7 +1599,7 @@ class VaultHarvester:
                 self._log(outcome, "inventory", rel_path, "skip_symlink", "Refused to follow symlink.")
                 continue
 
-            if rel_path in self.CONTROL_NAMES:
+            if rel_path in self.control_names:
                 try:
                     outcome.control_hashes[rel_path] = digest_file(full_path)
                 except OSError:

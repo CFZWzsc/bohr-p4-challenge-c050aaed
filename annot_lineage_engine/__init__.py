@@ -1,20 +1,39 @@
-"""Clean-room literature annotation harvesting, lineage DAG, and contract verification engine."""
+"""Clean-room literature annotation harvesting, lineage DAG, and split-turn curation engine."""
 from __future__ import annotations
 
-SCHEMA_REVISION = "2026.12.r2"
-RESULT_BYTE_CEILING = 19_000
-STDOUT_BYTE_CEILING = 2_000
+SCHEMA_REVISION = "2026.12.r4"
+RESULT_BYTE_CEILING = 16_500
+STDOUT_BYTE_CEILING = 1_480
+CHUNK_BYTE_CEILING = 6_000
+CHUNK_CHAR_CEILING = 6_800
+SYNTH_PAYLOAD_BYTE_CEILING = 10_500
+REPORT_MD_BYTE_CEILING = 10_500
 MAX_SCAN_FILES = 400
 MAX_DIR_DEPTH = 24
 TEXT_READ_CAP_BYTES = 4 * 1024 * 1024
 BINARY_INSPECT_CAP_BYTES = 32 * 1024 * 1024
 
+WORK_STATE_FILE = "lineage_state.json"
+WORK_INDEX_FILE = "lineage_index.md"
+WORK_CHUNK_PREFIX = "lineage_chunk_"
+WORK_SYNTH_FILE = "lineage_synth_payload.json"
+WORK_REPORT_FILE = "lineage_curation_report.md"
+
 __all__ = [
     "SCHEMA_REVISION",
     "RESULT_BYTE_CEILING",
     "STDOUT_BYTE_CEILING",
+    "CHUNK_BYTE_CEILING",
+    "CHUNK_CHAR_CEILING",
+    "SYNTH_PAYLOAD_BYTE_CEILING",
+    "REPORT_MD_BYTE_CEILING",
     "MAX_SCAN_FILES",
     "MAX_DIR_DEPTH",
     "TEXT_READ_CAP_BYTES",
     "BINARY_INSPECT_CAP_BYTES",
+    "WORK_STATE_FILE",
+    "WORK_INDEX_FILE",
+    "WORK_CHUNK_PREFIX",
+    "WORK_SYNTH_FILE",
+    "WORK_REPORT_FILE",
 ]

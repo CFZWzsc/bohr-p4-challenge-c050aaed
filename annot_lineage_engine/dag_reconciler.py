@@ -333,12 +333,18 @@ class LineageDagEngine:
                     continue
                 if (path_b, path_a) in edge_acc:
                     continue
+                explicit_notes = edge_acc.get((path_a, path_b), {}).get("notes", [])
+                heur_note = (
+                    ""
+                    if explicit_notes
+                    else f"Version progression inferred from stem order ({Path(path_a).name} -> {Path(path_b).name})."
+                )
                 _add(
                     path_a,
                     path_b,
                     "filename_version_progression",
                     "filename_version_heuristic",
-                    f"Version progression inferred from stem order ({Path(path_a).name} -> {Path(path_b).name}).",
+                    heur_note,
                 )
 
         edges: list[LineageEdge] = []
@@ -557,16 +563,16 @@ class LineageDagEngine:
             }
             vc_entries.append(entry)
             if value_changes or ("access" in deltas):
-                conflicts.append(
-                    {
-                        "entry_kind": "version_revision_delta",
-                        "work_id": wid,
-                        "files": [edge.older_path, edge.newer_path],
-                        "metadata_deltas": deltas,
-                        "measurement_revisions": value_changes,
-                        "resolution": entry["resolution"],
-                    }
-                )
+                c_item: dict[str, Any] = {
+                    "entry_kind": "version_revision_delta",
+                    "work_id": wid,
+                    "files": [edge.older_path, edge.newer_path],
+                    "measurement_revisions": value_changes,
+                    "resolution": entry["resolution"],
+                }
+                if deltas:
+                    c_item["metadata_deltas"] = deltas
+                conflicts.append(c_item)
 
         # Flag same-stem + same-extension files across directories with different SHA-256 and no revision markers/edges
         edge_pairs = {(e.older_path, e.newer_path) for e in edges} | {(e.newer_path, e.older_path) for e in edges}

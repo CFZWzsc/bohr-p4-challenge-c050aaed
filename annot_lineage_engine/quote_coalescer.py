@@ -8,8 +8,13 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
+from . import (
+    CHUNK_CHAR_CEILING,
+    WORK_CHUNK_PREFIX,
+    WORK_INDEX_FILE,
+)
 from .carrier_harvester import EvidenceState, HarvestOutcome, InkAnchor
-from .dag_reconciler import LineageSummary, VersionRole
+from .dag_reconciler import LineageSummary, RE_NUMBER_UNIT, VersionRole
 
 
 @dataclass(frozen=True, slots=True)
@@ -489,7 +494,10 @@ class QuoteCoalescerEngine:
         for rule in NOTE_CLASSIFICATION_RULES:
             m = rule.cue_regex.search(combined)
             if m:
-                return rule.category, f"cue:{m.group(0).lower()}"
+                cue_tok = m.group(0).strip().lower()
+                if len(cue_tok) > 22:
+                    cue_tok = cue_tok.split()[0]
+                return rule.category, f"cue:{cue_tok}"
         for rule in NOTE_CLASSIFICATION_RULES:
             if cq.primary_kind in rule.kind_triggers:
                 return rule.category, f"kind:{cq.primary_kind}"
@@ -786,21 +794,51 @@ class QuoteCoalescerEngine:
                 if len(superseded_disclosures) >= 3:
                     break
 
+        def _extract_meas(txt: str) -> list[str]:
+            seen_m: list[str] = []
+            for mm in RE_NUMBER_UNIT.finditer(txt):
+                val = f"{mm.group(1)} {mm.group(2)}"
+                if val not in seen_m:
+                    seen_m.append(val)
+            return seen_m
+
         ans_segments: list[str] = []
         for idx, cit in enumerate(citations):
             role_label = "权威定稿" if cit["version_role"] == VersionRole.AUTHORITATIVE.value else "语料记录"
             prefix = f"依据{role_label} {cit['source_file']}（{cit['locator']}）" if idx == 0 else f"补充{role_label} {cit['source_file']}（{cit['locator']}）"
-            seg = f"{prefix}逐字记载：「{cit['verbatim_quote']}」"
-            if cit.get("margin_note"):
-                seg += f"（批注：{cit['margin_note']}）"
-            ans_segments.append(seg + "。")
+            mnote = (cit.get("margin_note") or "").strip()
+            has_zh_note = bool(mnote and re.search(r"[\u4e00-\u9fff]", mnote))
+            if has_zh_note:
+                meas = _extract_meas(cit["verbatim_quote"])
+                missing_meas = [mv for mv in meas if mv.split()[0] not in mnote]
+                meas_clause = f"关键测值：{' / '.join(missing_meas)}；" if missing_meas else ""
+                seg = f"{prefix}：{meas_clause}{mnote}"
+            else:
+                seg = f"{prefix}逐字记载：「{cit['verbatim_quote']}」"
+                if mnote:
+                    seg += f"（批注：{mnote}）"
+            ans_segments.append(seg.rstrip("。.") + "。")
 
         if superseded_disclosures:
-            old_parts = [
-                f"{d['source_file']}（{d['locator']}）曾记「{d['verbatim_quote']}」"
-                for d in superseded_disclosures[:2]
-            ]
-            ans_segments.append(f"历史旧版（已取代）披露：{'；'.join(old_parts)}，仅作谱系留痕，不替代定稿。")
+            old_parts: list[str] = []
+            for d in superseded_disclosures[:2]:
+                d_meas = _extract_meas(d["verbatim_quote"])
+                d_note = (d.get("margin_note") or "").strip()
+                if d_meas and re.search(r"[\u4e00-\u9fff]", d_note):
+                    old_parts.append(f"{d['source_file']}（{d['locator']}）曾估 {' / '.join(d_meas)}")
+                else:
+                    old_parts.append(f"{d['source_file']}（{d['locator']}）曾记「{d['verbatim_quote']}」")
+            # Attach documented revision reason from lineage edges when available
+            auth_files = {c["source_file"] for c in citations}
+            sup_files = {d["source_file"] for d in superseded_disclosures}
+            edge_reasons: list[str] = []
+            for ed in self.lineage.edges:
+                if ed.older_path in sup_files and ed.newer_path in auth_files:
+                    primary_reason = ed.note.split(" | ")[0].strip()
+                    if primary_reason and not primary_reason.startswith("Version progression inferred"):
+                        edge_reasons.append(primary_reason.rstrip("。."))
+            reason_clause = f"；修订依据：{'；'.join(dict.fromkeys(edge_reasons))}" if edge_reasons else ""
+            ans_segments.append(f"旧版（已取代）披露：{'；'.join(old_parts)}{reason_clause}，仅作谱系留痕，不替代定稿。")
 
         return QueryAnswer(
             query_id=qid,
@@ -815,73 +853,269 @@ class QuoteCoalescerEngine:
         )
 
 
-def write_work_briefs(
+def _trim_char_lines(lines: list[str], char_limit: int) -> str:
+    kept: list[str] = []
+    used = 0
+    for ln in lines:
+        add_len = len(ln) + 1
+        if used + add_len <= char_limit:
+            kept.append(ln)
+            used += add_len
+        else:
+            break
+    return "\n".join(kept) + "\n"
+
+
+def _split_oversized_block(block: str, max_chars: int) -> list[str]:
+    pieces: list[str] = []
+    cur_lines: list[str] = []
+    cur_chars = 0
+    for ln in block.splitlines():
+        if len(ln) + 1 > max_chars:
+            ln = ln[: max(max_chars - 12, 120)].rstrip() + " ..."
+        add_len = len(ln) + 1
+        if cur_lines and cur_chars + add_len > max_chars:
+            pieces.append("\n".join(cur_lines))
+            cur_lines = [ln]
+            cur_chars = add_len
+        else:
+            cur_lines.append(ln)
+            cur_chars += add_len
+    if cur_lines:
+        pieces.append("\n".join(cur_lines))
+    return pieces
+
+
+def _pack_blocks_into_chunks(blocks: list[str], char_limit: int) -> list[str]:
+    usable = max(char_limit - 120, 1024)
+    normalized: list[str] = []
+    for blk in blocks:
+        blk_s = blk.strip()
+        if not blk_s:
+            continue
+        if len(blk_s) + 2 > usable:
+            normalized.extend(_split_oversized_block(blk_s, usable))
+        else:
+            normalized.append(blk_s)
+
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_chars = 0
+    for blk in normalized:
+        sep = "\n\n" if cur else ""
+        add_chars = len(sep) + len(blk)
+        if cur and cur_chars + add_chars > usable:
+            chunks.append("\n\n".join(cur))
+            cur = [blk]
+            cur_chars = len(blk)
+        else:
+            cur.append(blk)
+            cur_chars += add_chars
+    if cur:
+        chunks.append("\n\n".join(cur))
+    return chunks or ["（本批语料无批注或明细记录。）"]
+
+
+def write_lineage_dossiers(
     work_dir: Path,
     case_id: str,
-    recommended_status: str,
+    baseline_status: str,
     outcome: HarvestOutcome,
     lineage: LineageSummary,
     bundle: SynthesisBundle,
-) -> None:
+    case_obj: dict[str, Any] | None = None,
+    contract_summary: list[str] | None = None,
+    primary_report_path: str = "annotation-curation-report.md",
+    source_mutation: str = "none",
+) -> dict[str, Any]:
+    """Writes folded chunked /app/work/lineage_chunk_XX.md dossiers (<=3 files typical, EVERY file strictly <= 6,800 chars)."""
     work_dir.mkdir(parents=True, exist_ok=True)
+    for old_chunk in work_dir.glob(f"{WORK_CHUNK_PREFIX}*.md"):
+        try:
+            old_chunk.unlink()
+        except OSError:
+            pass
+    stale_idx = work_dir / WORK_INDEX_FILE
+    if stale_idx.is_file():
+        try:
+            stale_idx.unlink()
+        except OSError:
+            pass
 
-    # 1. Exact canonical quotes index for verbatim copy-back
-    q_lines = ["# Canonical Verbatim Quotes Index (Copy Exact Text Between Quotes)"]
-    for cq in bundle.canonical_quotes:
-        q_lines.append(
-            f"{cq.quote_id} | {cq.source_rel} | {cq.locator} | role={cq.version_role} | "
-            f"continuity={cq.version_continuity} | kind={cq.primary_kind} | color={cq.color or 'null'} | \"{cq.verbatim_quote}\""
-        )
-    (work_dir / "quotes_index.txt").write_text("\n".join(q_lines) + "\n", encoding="utf-8")
+    annot_counts: dict[str, int] = {}
+    for a in outcome.anchors:
+        annot_counts[a.source_rel] = annot_counts.get(a.source_rel, 0) + 1
 
-    # 2. Concise Chinese dossier for Agent single-turn review
-    d_lines = [
-        f"# 批注盘点与谱系策展简报（case_id: {case_id}）",
-        f"- 推荐状态（status）：`{recommended_status}`",
-        f"- 统计：文件={len(outcome.entries)} | 原始批注={len(outcome.anchors)} | 归并引文={len(bundle.canonical_quotes)} | 笔记={len(bundle.notes)} | 关联边={len(bundle.links)} | 版本边={len(lineage.edges)} | 重复簇={len(lineage.duplicate_groups)} | DAG无环={lineage.dag_acyclic} | 跳过={len(outcome.skipped)} | 未解决={len(outcome.unresolved)}",
-        f"- 上限触发（caps）：{outcome.caps_triggered if outcome.caps_triggered else 'none'}",
-        "- 撰稿提示：报告与分析采用自然中文，所有 `verbatim_quote`/`quote` 原样逐字复制自下方或 `quotes_index.txt`，库外无据题严格返回 `insufficient_evidence` 与 `citations: []`。",
-        "",
-        "## 1. 文件盘点与 SHA-256 副本",
+    task_instr = ""
+    if isinstance(case_obj, dict):
+        for tk in ("task_instruction", "instruction", "task", "description"):
+            tv = case_obj.get(tk)
+            if isinstance(tv, str) and tv.strip():
+                task_instr = tv.strip()[:220]
+                break
+
+    # 1. Assemble folded lossless detail blocks (overview + inventory + notes + lineage + quarantine + QA)
+    detail_blocks: list[str] = []
+
+    copies_ok = sum(1 for e in outcome.entries if e.copy_verified)
+    overview_lines = [
+        f"## 0. 案例基线与只读盘点（status={baseline_status}, report=`{primary_report_path}`, source_mutation={source_mutation}, preserved_copies={copies_ok}/{len(outcome.entries)}, dag_acyclic={lineage.dag_acyclic}）",
+        f"- 计数：文件={len(outcome.entries)} | 原始批注={len(outcome.anchors)} | 规范笔记={len(bundle.notes)} | 关联边={len(bundle.links)} | 版本边={len(lineage.edges)} | 重复簇={len(lineage.duplicate_groups)} | 隔离={len(outcome.skipped)} | 未解={len(outcome.unresolved)}",
+        f"- 契约键：{', '.join(contract_summary or []) or '默认契约超集'}",
     ]
+    if task_instr:
+        overview_lines.append(f"- 工单目标：{task_instr}")
+    overview_lines.extend(
+        [
+            "| 文件 | 载体 | 字节 | SHA256前12 | 族/角色 | 批注 | 状态 |",
+            "|---|---|---:|---|---|---:|---|",
+        ]
+    )
     for e in outcome.entries:
-        role = lineage.role_by_path.get(e.rel_path, "standalone")
         wid = lineage.work_id_by_path.get(e.rel_path, "W0000")
-        d_lines.append(
-            f"- `{e.rel_path}` | {e.carrier} | {e.size_bytes}B (read={e.bytes_inspected}B, trunc={e.read_truncated}) | mode={e.mode_octal} | sha256=`{(e.sha256 or 'null')[:16]}` | work={wid}({role}) | copy_ok={e.copy_verified} | status={e.status}"
+        role = lineage.role_by_path.get(e.rel_path, "standalone")
+        st_lbl = e.status if not e.diagnostic else f"{e.status}:{e.diagnostic[:24]}"
+        overview_lines.append(
+            f"| `{e.rel_path}` | {e.carrier} | {e.size_bytes} | `{(e.sha256 or 'null')[:12]}` | {wid}/{role} | {annot_counts.get(e.rel_path, 0)} | {st_lbl} |"
         )
+    detail_blocks.append("\n".join(overview_lines))
 
-    d_lines.append("")
-    d_lines.append("## 2. 结构化笔记与逐字引文")
+    # Group A: All structured notes with exact verbatim quotes & margin notes
+    detail_blocks.append("## A. 规范批注与逐字原文池（引号内逐字保留）")
+    if not bundle.notes:
+        detail_blocks.append("- 当前语料未抽取到带正文的批注记录。")
     for n in bundle.notes:
-        d_lines.append(
-            f"- `{n.note_id}` ({n.category} / {n.category_basis}) | `{n.source_rel}` `{n.locator}` | role={n.version_role}({n.version_continuity}) | kind={n.kind} | color={n.color or 'null'} | 逐字引文：\"{n.verbatim_quote}\""
-            + (f" | 批注备注：{n.margin_note}" if n.margin_note else "")
+        page_lbl = f"p={n.page}" if n.page is not None else "p=null"
+        note_line = f"\n  margin_note: {n.margin_note}" if n.margin_note else ""
+        block = (
+            f"- **{n.note_id}** [{n.work_id}/{n.version_role}/{n.version_continuity}] anchors={','.join(n.annotation_ids)} | "
+            f"`{n.source_rel}` ({page_lbl}, `{n.locator}`, {n.kind}, color={n.color or 'null'}) | cat=`{n.category}` ({n.category_basis})\n"
+            f"  quote: \"{n.verbatim_quote}\"{note_line}"
         )
+        detail_blocks.append(block)
 
-    d_lines.append("")
-    d_lines.append("## 3. 版本谱系、重复簇与冲突")
-    if not lineage.version_conflicts_entries:
-        d_lines.append("- 未检测到跨版本取代边或重复簇。")
-    for vc in lineage.version_conflicts_entries:
-        d_lines.append(f"- `{vc.get('entry_kind')}`: {vc}")
-
-    d_lines.append("")
-    d_lines.append("## 4. 异常、跳过与未解决项")
-    if outcome.skipped or outcome.unresolved:
-        for s in outcome.skipped:
-            d_lines.append(f"- skipped: {s}")
-        for u in outcome.unresolved:
-            d_lines.append(f"- unresolved: {u}")
-    else:
-        d_lines.append("- 无跳过、损坏或未解决项。")
-
-    if bundle.qa_results:
-        d_lines.append("")
-        d_lines.append("## 5. 检索问答与诚实拒答")
-        for qa in bundle.qa_results:
-            d_lines.append(
-                f"- `{qa.query_id}` [{qa.epistemic_status} / {qa.verdict}] Q: {qa.question} -> A: {qa.answer}"
+    if outcome.bibliography:
+        bib_lines = ["## A2. 书目元数据条目（BibTeX，多条目非冲突）"]
+        for bib in outcome.bibliography:
+            bib_lines.append(
+                f"- `{bib.get('key')}` (`{bib.get('source_file')}` `{bib.get('locator')}`): "
+                f"{bib.get('author', 'unknown')} ({bib.get('year', 'n.d.')}) — {bib.get('title', '')}"
             )
+        detail_blocks.append("\n".join(bib_lines))
 
-    (work_dir / "dossier.md").write_text("\n".join(d_lines) + "\n", encoding="utf-8")
+    # Group B: Duplicate clusters, version edges, measurement revisions, conflicts, links & quarantine
+    lineage_blocks: list[str] = ["## B. 重复簇、版本谱系演进、冲突与受控知识关联"]
+    for dg in lineage.duplicate_groups:
+        lineage_blocks.append(
+            f"- 重复簇 `{dg.group_id}` | sha256=`{dg.sha256[:16]}` | canonical=`{dg.canonical_path}` | "
+            f"members={list(dg.member_paths)}（零删除全保留）"
+        )
+    vc_edge_map = {
+        (vc.get("older"), vc.get("newer")): vc
+        for vc in lineage.version_conflicts_entries
+        if vc.get("entry_kind") == "supersession_edge"
+    }
+    for ed in lineage.edges:
+        wid = lineage.work_id_by_path.get(ed.newer_path, "W0000")
+        vc = vc_edge_map.get((ed.older_path, ed.newer_path), {})
+        revs = vc.get("measurement_revisions") or []
+        deltas = vc.get("metadata_deltas") or {}
+        rev_s = f" | measurement_revisions={revs}" if revs else ""
+        delta_s = f" | metadata_deltas={deltas}" if deltas else ""
+        lineage_blocks.append(
+            f"- 版本取代边 `{wid}`: `{ed.older_path}` -> `{ed.newer_path}` | "
+            f"provenance={list(ed.provenances)} | note={ed.note}{rev_s}{delta_s}"
+        )
+    for conf in lineage.conflicts:
+        lineage_blocks.append(
+            f"- 冲突 `{conf.get('entry_kind')}` (`{conf.get('work_id', 'W0000')}`): "
+            f"files={conf.get('files') or conf.get('cycle_path')} | "
+            f"detail={conf.get('detail') or conf.get('measurement_revisions')} | "
+            f"resolution={conf.get('resolution', '')}"
+        )
+    if bundle.links:
+        seen_p: set[tuple[str, str]] = set()
+        link_lines = ["### 受控知识关联边（Top 10，完整见 links.json）"]
+        for lk in sorted(bundle.links, key=lambda x: (-x.jaccard, -len(x.shared_terms), x.source_note_id, x.target_note_id)):
+            pk = (min(lk.source_note_id, lk.target_note_id), max(lk.source_note_id, lk.target_note_id))
+            if pk in seen_p:
+                continue
+            seen_p.add(pk)
+            link_lines.append(
+                f"- `{lk.source_note_id}` <-> `{lk.target_note_id}` (jaccard={lk.jaccard}, shared={list(lk.shared_terms[:5])})"
+            )
+            if len(link_lines) >= 11:
+                break
+        lineage_blocks.append("\n".join(link_lines))
+    if not (lineage.duplicate_groups or lineage.edges or lineage.conflicts):
+        lineage_blocks.append("- 本批语料未检出精确重复簇、跨版本取代边或谱系冲突。")
+    detail_blocks.extend(lineage_blocks)
+
+    if outcome.skipped or outcome.unresolved:
+        q_lines = ["## B2. 异常隔离与未解决锚点"]
+        for sk in outcome.skipped:
+            q_lines.append(
+                f"- 隔离 `{sk.get('source_file')}` | reason=`{sk.get('reason')}` | "
+                f"preserved_copy=`{sk.get('preserved_copy', 'n/a')}` | recovery={sk.get('recovery', '')}"
+            )
+        for un in outcome.unresolved:
+            q_lines.append(
+                f"- 未解 `{un.get('source_file')}` | locator=`{un.get('locator')}` | "
+                f"kind=`{un.get('kind')}` | detail={un.get('detail')} | resolution={un.get('resolution', '')}"
+            )
+        detail_blocks.append("\n".join(q_lines))
+
+    # Group C: User queries & ranked evidence hits
+    detail_blocks.append("## C. 工单检索问题、候选逐字证据与旧版对照")
+    if not bundle.qa_results:
+        detail_blocks.append("- 本案例未声明检索问答条目。")
+    for qa in bundle.qa_results:
+        lock_banner = (
+            "LOCK=NO_EVIDENCE（库外无据：citation_note_ids=[]，诚实拒答）"
+            if qa.epistemic_status == "insufficient_evidence"
+            else "LOCK=SUPPORTED（权威优先整合定稿并披露旧版差异，按 citation_note_ids 回填逐字引文）"
+        )
+        q_parts = [
+            f"### {qa.query_id} | {lock_banner}",
+            f"- 问题：{qa.question}",
+            f"- 基线答复：{qa.answer}",
+        ]
+        for cit in qa.citations:
+            q_parts.append(
+                f"- 权威引文 `{cit.get('note_id')}` (`{cit.get('source_file')}` `{cit.get('locator')}`, "
+                f"{cit.get('version_role')}, color={cit.get('color') or 'null'}): \"{cit.get('verbatim_quote')}\""
+                + (f" | 批注: {cit.get('margin_note')}" if cit.get("margin_note") else "")
+            )
+        for sup in qa.superseded_disclosures:
+            q_parts.append(
+                f"- 旧版对照 `{sup.get('note_id')}` (`{sup.get('source_file')}` `{sup.get('locator')}`): "
+                f"\"{sup.get('verbatim_quote')}\""
+            )
+        detail_blocks.append("\n".join(q_parts))
+
+    # Write folded chunk files strictly <= CHUNK_CHAR_CEILING (6,800 chars, zero read_file truncation!)
+    raw_chunks = _pack_blocks_into_chunks(detail_blocks, CHUNK_CHAR_CEILING)
+    total_chunks = len(raw_chunks)
+    chunk_files: list[str] = []
+    max_chunk_chars = 0
+    max_chunk_bytes = 0
+    for idx, body in enumerate(raw_chunks, start=1):
+        cname = f"{WORK_CHUNK_PREFIX}{idx:02d}.md"
+        cpath = work_dir / cname
+        hdr = f"# 批注谱系详单分片 {idx}/{total_chunks}（{case_id}）\n\n"
+        content = hdr + body.strip() + "\n"
+        if len(content) > CHUNK_CHAR_CEILING:
+            content = _trim_char_lines(content.splitlines(), CHUNK_CHAR_CEILING)
+        cpath.write_text(content, encoding="utf-8")
+        cchars = len(content)
+        cbytes = len(content.encode("utf-8"))
+        max_chunk_chars = max(max_chunk_chars, cchars)
+        max_chunk_bytes = max(max_chunk_bytes, cbytes)
+        chunk_files.append(f"/app/work/{cname}")
+
+    return {
+        "chunk_files": chunk_files,
+        "total_chunks": total_chunks,
+        "max_chunk_chars": max_chunk_chars,
+        "max_chunk_bytes": max_chunk_bytes,
+    }

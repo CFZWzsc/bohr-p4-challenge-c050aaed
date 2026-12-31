@@ -14,18 +14,18 @@
 ## 本地复现命令（示例）
 
 ```bash
-# 单步三态安全运行（自动完成 harvest + finalize --autofix）
-python3 -B scripts/run_skill_safe.py \
+# 单步三态安全运行（自动完成 prepare + finalize --autofix）
+python3 -B /skills/weekly-skill/scripts/run_skill.py \
   --case examples/abyssal_coral_annotations_demo/case.json \
   --output /tmp/coral_demo_out/result.json
 
-# 分步两阶段运行（供 Agent 工作流调用）
-python3 -B scripts/run_skill_safe.py harvest \
+# 三步增量协作模式（Step 1 立即落盘完整正态基线 + 全套台账与主报告 + <=6KB/片详单；Step 2 可选写入精炼载荷与报告；Step 3 无损终审封存）
+python3 -B /skills/weekly-skill/scripts/run_skill.py prepare \
   --input examples/abyssal_coral_annotations_demo \
   --work /tmp/coral_demo_work \
   --output /tmp/coral_demo_out
 
-python3 -B scripts/run_skill_safe.py finalize \
+python3 -B /skills/weekly-skill/scripts/run_skill.py finalize \
   --input examples/abyssal_coral_annotations_demo \
   --work /tmp/coral_demo_work \
   --output /tmp/coral_demo_out \

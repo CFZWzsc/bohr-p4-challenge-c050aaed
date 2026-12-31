@@ -1,6 +1,6 @@
 skill:
   name: corpus-marginalia-lineage-curator
-  entrypoint: scripts/run_skill_safe.py
+  entrypoint: scripts/run_skill.py
   runtime: python3
   min_python: "3.10"
   offline_only: true
@@ -30,16 +30,25 @@ mounts:
   input_readonly: /input
   work_scratch: /app/work
   output_deliverables: /app/output
+work_artifacts:
+  - /app/work/lineage_state.json
+  - /app/work/lineage_chunk_01.md
+  - /app/work/lineage_chunk_02.md
+  - /app/work/lineage_synth_payload.json
+  - /app/work/lineage_curation_report.md
 limits:
-  result_json_max_bytes: 19000
-  stdout_summary_max_bytes: 2000
+  result_json_max_bytes: 16500
+  stdout_summary_max_bytes: 1480
+  chunk_dossier_max_chars: 6800
+  synth_payload_max_bytes: 10500
+  curation_report_max_bytes: 10500
   max_scan_files: 400
   max_dir_depth: 24
   text_read_cap_bytes: 4194304
   binary_inspect_cap_bytes: 33554432
 deliverables:
   - result.json
-  - curation-report.md
+  - annotation-curation-report.md
   - run-review.md
   - manifest.csv
   - metadata.json
